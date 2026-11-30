@@ -78,6 +78,15 @@ data class StarMediaFactDigest(
     val usable: Boolean
 )
 
+/** Conference-scoped media facts; never inferred from channel-level HELLO primary fields. */
+data class ConferenceStarMediaFactsDigest(
+    val conferenceId: String,
+    val anchorModuleId: String,
+    val anchorEpoch: Long,
+    val meshGeneration: Long,
+    val facts: List<StarMediaFactDigest>
+)
+
 data class HelloPayload(
     val moduleId: String,
     val endpoints: List<RemoteEndpointInfo>,
@@ -87,7 +96,12 @@ data class HelloPayload(
     val anchorEpoch: Long = 0L,
     val primaryModuleId: String? = null,
     val backupModuleId: String? = null,
+    /** Exact GROUP session owning primary/backup/anchorEpoch. */
+    val anchorSessionId: String? = null,
     val channelId: String? = null,
+    /** Exact session scope for roster digest fields; absent legacy HELLO is never bound to a CONFERENCE by channel alone. */
+    val membershipSessionId: String? = null,
+    val membershipSessionType: String? = null,
     val rosterEpoch: Long = 0L,
     val meshGeneration: Long = 0L,
     val memberHash: Int = 0,
@@ -96,6 +110,8 @@ data class HelloPayload(
     val transportEpoch: Long = 0L,
     /** CPP per-edge media facts; producer is [moduleId], edge is (primary, spoke). */
     val starMediaFacts: List<StarMediaFactDigest> = emptyList(),
+    /** Explicitly scoped meeting facts. Legacy [starMediaFacts] are not authoritative for conferences. */
+    val conferenceStarMediaFacts: ConferenceStarMediaFactsDigest? = null,
     /** Optional Profile01 signing / establishment SPKI for late mesh peers. */
     val meshTrust: MeshPeerTrustHelloDigest? = null,
 ) {
@@ -119,8 +135,15 @@ data class HelloPayload(
         if (!backupModuleId.isNullOrBlank()) {
             json.put("backupModuleId", backupModuleId)
         }
+        if (!anchorSessionId.isNullOrBlank()) {
+            json.put("anchorSessionId", anchorSessionId)
+        }
         if (!channelId.isNullOrBlank()) {
             json.put("channelId", channelId)
+        }
+        if (!membershipSessionId.isNullOrBlank() && !membershipSessionType.isNullOrBlank()) {
+            json.put("membershipSessionId", membershipSessionId)
+            json.put("membershipSessionType", membershipSessionType)
         }
         if (rosterEpoch > 0L) {
             json.put("rosterEpoch", rosterEpoch)
@@ -148,6 +171,21 @@ data class HelloPayload(
             }
             json.put("starMediaFacts", arrFacts)
         }
+        conferenceStarMediaFacts?.let { digest ->
+            val arrFacts = JSONArray()
+            digest.facts.forEach { fact ->
+                arrFacts.put(JSONObject().put("spoke", fact.spokeModuleId).put("usable", fact.usable))
+            }
+            json.put(
+                "conferenceStarMediaFacts",
+                JSONObject()
+                    .put("conferenceId", digest.conferenceId)
+                    .put("anchorModuleId", digest.anchorModuleId)
+                    .put("anchorEpoch", digest.anchorEpoch)
+                    .put("meshGeneration", digest.meshGeneration)
+                    .put("facts", arrFacts)
+            )
+        }
         meshTrust?.let { json.put("meshTrust", it.encodeJson()) }
         return json.toString()
     }
@@ -168,7 +206,10 @@ data class HelloPayload(
                 anchorEpoch = json.optLong("anchorEpoch", 0L),
                 primaryModuleId = json.optString("primaryModuleId").takeIf { it.isNotBlank() },
                 backupModuleId = json.optString("backupModuleId").takeIf { it.isNotBlank() },
+                anchorSessionId = json.optString("anchorSessionId").takeIf { it.isNotBlank() },
                 channelId = json.optString("channelId").takeIf { it.isNotBlank() },
+                membershipSessionId = json.optString("membershipSessionId").takeIf { it.isNotBlank() },
+                membershipSessionType = json.optString("membershipSessionType").takeIf { it.isNotBlank() },
                 rosterEpoch = json.optLong("rosterEpoch", 0L),
                 meshGeneration = json.optLong("meshGeneration", 0L),
                 memberHash = json.optInt("memberHash", 0),
@@ -177,6 +218,9 @@ data class HelloPayload(
                 },
                 transportEpoch = json.optLong("transportEpoch", 0L),
                 starMediaFacts = decodeStarMediaFacts(json.optJSONArray("starMediaFacts")),
+                conferenceStarMediaFacts = decodeConferenceStarMediaFacts(
+                    json.optJSONObject("conferenceStarMediaFacts")
+                ),
                 meshTrust = MeshPeerTrustHelloDigest.decodeJson(json.optJSONObject("meshTrust")),
             )
         }.getOrNull()
@@ -188,6 +232,21 @@ data class HelloPayload(
                 val spoke = obj.optString("spoke").takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 StarMediaFactDigest(spokeModuleId = spoke, usable = obj.optBoolean("usable", false))
             }
+        }
+
+        private fun decodeConferenceStarMediaFacts(json: JSONObject?): ConferenceStarMediaFactsDigest? {
+            if (json == null) return null
+            val conferenceId = json.optString("conferenceId").takeIf { it.isNotBlank() } ?: return null
+            val anchorModuleId = json.optString("anchorModuleId").takeIf { it.isNotBlank() } ?: return null
+            val anchorEpoch = json.optLong("anchorEpoch", 0L).takeIf { it > 0L } ?: return null
+            val facts = decodeStarMediaFacts(json.optJSONArray("facts"))
+            return ConferenceStarMediaFactsDigest(
+                conferenceId = conferenceId,
+                anchorModuleId = anchorModuleId,
+                anchorEpoch = anchorEpoch,
+                meshGeneration = json.optLong("meshGeneration", 0L),
+                facts = facts
+            )
         }
     }
 }

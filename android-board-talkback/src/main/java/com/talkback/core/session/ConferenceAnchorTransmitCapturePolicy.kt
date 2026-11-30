@@ -1,6 +1,8 @@
 package com.talkback.core.session
 
 import com.talkback.core.model.ModuleId
+import com.talkback.core.webrtc.ProgramRelayMode
+import com.talkback.core.webrtc.WebRtcAudioEngine
 
 /**
  * ANCHOR host (main listen device): uplink uses [com.talkback.core.webrtc.ConferenceAudioBus]
@@ -20,5 +22,17 @@ object ConferenceAnchorTransmitCapturePolicy {
         if (session.muted) return false
         val anchor = session.anchorModuleId ?: return false
         return anchor == localModuleId
+    }
+
+    /** Anchor host conference offer: program track must exist in the first SDP. */
+    fun prepareEngineForHostOffer(
+        session: TalkbackSession,
+        localModuleId: ModuleId,
+        engine: WebRtcAudioEngine,
+    ) {
+        if (!deferPeerWebRtcCapture(session, localModuleId)) return
+        engine.setProgramRelayMode(ProgramRelayMode.PROGRAM)
+        engine.setProgramSendAuthorized(authorized = true)
+        engine.prepareProgramUplinkForNegotiation()
     }
 }

@@ -46,18 +46,18 @@ object MembershipDigestSupport {
      * Accepted CONFERENCE wins over coexisting GROUP so HELLO authority matches conference recovery.
      */
     fun selectHelloDigestSession(sessions: Collection<TalkbackSession>): TalkbackSession? {
-        sessions.firstOrNull {
+        sessions.filter {
             it.type == SessionType.CONFERENCE && it.accepted && it.channelId != null
-        }?.let { return it }
-        sessions.firstOrNull {
+        }.singleOrNull()?.let { return it }
+        sessions.filter {
             it.type == SessionType.GROUP && it.accepted && it.channelId != null
-        }?.let { return it }
-        return sessions.firstOrNull {
+        }.singleOrNull()?.let { return it }
+        return sessions.filter {
             (it.type == SessionType.GROUP || it.type == SessionType.CONFERENCE) &&
                 it.accepted &&
                 it.channelId != null &&
                 it.mediaTopology == GroupMediaTopology.ANCHOR
-        }
+        }.singleOrNull()
     }
 
     fun selectGroupSessionOnChannel(

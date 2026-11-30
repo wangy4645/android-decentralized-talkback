@@ -123,7 +123,35 @@ class ConferenceParticipantProjectorTest {
     }
 
     @Test
-    fun visible_acceptedMediaNoneNotShownYet() {
+    fun visible_anchorSpokesListedWithoutPairwiseMedia() {
+        val out = ConferenceParticipantProjector.project(
+            ConferenceParticipantProjector.Input(
+                localModuleId = m02,
+                localKey = "M02-E01",
+                sessionAccepted = true,
+                roster = listOf(
+                    EndpointAddress(m01, EndpointId("E01")),
+                    EndpointAddress(m02, EndpointId("E01")),
+                    EndpointAddress(m03, EndpointId("E01")),
+                    EndpointAddress(ModuleId("M04"), EndpointId("E01"))
+                ),
+                memberViews = listOf(
+                    view("M01", InviteState.ACCEPTED, MediaState.NONE),
+                    view("M03", InviteState.ACCEPTED, MediaState.NONE),
+                    view("M04", InviteState.ACCEPTED, MediaState.CONNECTED)
+                )
+            )
+        )
+        assertEquals(4, out.visibleParticipantCount)
+        assertEquals(
+            setOf("M01", "M02", "M03", "M04"),
+            out.visibleParticipants.map { it.moduleId }.toSet()
+        )
+        assertFalse(out.awaitingAdditionalParticipants)
+    }
+
+    @Test
+    fun visible_acceptedMediaNoneStillListed() {
         val out = ConferenceParticipantProjector.project(
             input(
                 memberViews = listOf(
@@ -131,8 +159,12 @@ class ConferenceParticipantProjectorTest {
                 )
             )
         )
-        assertEquals(1, out.visibleParticipantCount)
-        assertTrue(out.awaitingAdditionalParticipants)
+        assertEquals(2, out.visibleParticipantCount)
+        assertEquals(
+            ConferenceParticipantDisplayState.VISIBLE_CONNECTED,
+            out.visibleParticipants.first { it.moduleId == "M02" }.displayState
+        )
+        assertFalse(out.awaitingAdditionalParticipants)
     }
 
     @Test
@@ -181,6 +213,13 @@ class ConferenceParticipantProjectorTest {
             null,
             ConferenceParticipantProjector.displayStateForRemote(
                 view("M02", InviteState.INVITING, MediaState.NONE),
+                left = false
+            )
+        )
+        assertEquals(
+            ConferenceParticipantDisplayState.VISIBLE_CONNECTED,
+            ConferenceParticipantProjector.displayStateForRemote(
+                view("M02", InviteState.ACCEPTED, MediaState.NONE),
                 left = false
             )
         )

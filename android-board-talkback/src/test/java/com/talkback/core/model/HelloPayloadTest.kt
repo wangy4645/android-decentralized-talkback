@@ -132,6 +132,33 @@ class HelloPayloadTest {
     }
 
     @Test
+    fun encodeDecode_conferenceStarMediaFactsAreExplicitlyScoped() {
+        val payload = HelloPayload(
+            moduleId = "M03",
+            endpoints = emptyList(),
+            channelId = "channel-1",
+            primaryModuleId = "M01",
+            conferenceStarMediaFacts = ConferenceStarMediaFactsDigest(
+                conferenceId = "conference-m03",
+                anchorModuleId = "M03",
+                anchorEpoch = 101L,
+                meshGeneration = 7L,
+                facts = listOf(StarMediaFactDigest("M04", true))
+            )
+        )
+
+        val decoded = HelloPayload.decode(payload.encode())
+        assertNotNull(decoded)
+        val digest = decoded!!.conferenceStarMediaFacts
+        assertNotNull(digest)
+        assertEquals("conference-m03", digest!!.conferenceId)
+        assertEquals("M03", digest.anchorModuleId)
+        assertEquals(101L, digest.anchorEpoch)
+        assertEquals(7L, digest.meshGeneration)
+        assertEquals("M04", digest.facts.single().spokeModuleId)
+    }
+
+    @Test
     fun encodeDecode_meshTrust_roundTrip() {
         val digest =
             MeshPeerTrustHelloDigest(

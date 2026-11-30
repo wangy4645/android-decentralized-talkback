@@ -7,8 +7,10 @@ package com.talkback.core.session
  * CREATE (first MESH → ANCHOR admission):
  *   candidateAnchorId = initiatorModuleId
  *
- * RUN (preserve / failover / ordinary re-read):
- *   candidateAnchorId = rankingCandidateAnchorId (unchanged ranking path)
+ * RUN (ordinary re-read):
+ *   preserve the conference-owned media anchor; if the conference was in MESH
+ *   and has no anchor when it grows back to threshold, start a new initial
+ *   admission from its initiator.
  * ```
  *
  * GROUP / PTT election is out of scope — callers must not invoke this for non-Conference admission.
@@ -22,7 +24,7 @@ object ConferenceInitialAnchorPolicy {
 
     enum class Reason {
         INITIAL_ANCHOR_POLICY,
-        RANKING_CANDIDATE
+        PRESERVE_CONFERENCE_ANCHOR
     }
 
     data class Input(
@@ -31,8 +33,6 @@ object ConferenceInitialAnchorPolicy {
         val threshold: Int,
         val currentTopologyMode: ConferenceTopologyMode?,
         val currentAnchorId: String?,
-        /** From [AnchorRanking.elect]; used only when not CREATE first admission. */
-        val rankingCandidateAnchorId: String?
     )
 
     data class Output(
@@ -50,9 +50,9 @@ object ConferenceInitialAnchorPolicy {
             )
         }
         return Output(
-            candidateAnchorId = input.rankingCandidateAnchorId,
+            candidateAnchorId = input.currentAnchorId,
             phase = Phase.RUN,
-            reason = Reason.RANKING_CANDIDATE
+            reason = Reason.PRESERVE_CONFERENCE_ANCHOR
         )
     }
 

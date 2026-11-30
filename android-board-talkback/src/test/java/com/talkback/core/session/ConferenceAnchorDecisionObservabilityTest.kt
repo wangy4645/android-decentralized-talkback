@@ -57,7 +57,7 @@ class ConferenceAnchorDecisionObservabilityTest {
             conferenceId = "c1",
             members = listOf("M01", "M02", "M03", "M04"),
             hostModuleId = "M01",
-            candidateAnchorId = "M01",
+            candidateAnchorId = "M02",
             threshold = 4,
             currentTopologyMode = ConferenceTopologyMode.ANCHOR,
             currentAnchorId = "M02"
@@ -65,7 +65,7 @@ class ConferenceAnchorDecisionObservabilityTest {
         val initial = ConferenceInitialAnchorPolicy.Output(
             candidateAnchorId = "M01",
             phase = ConferenceInitialAnchorPolicy.Phase.RUN,
-            reason = ConferenceInitialAnchorPolicy.Reason.RANKING_CANDIDATE
+            reason = ConferenceInitialAnchorPolicy.Reason.PRESERVE_CONFERENCE_ANCHOR
         )
         val decision = AnchorAdmissionDecision.Anchor("M02")
         val event = ConferenceAnchorDecisionObservability.eventForAdmission(input, initial, decision)

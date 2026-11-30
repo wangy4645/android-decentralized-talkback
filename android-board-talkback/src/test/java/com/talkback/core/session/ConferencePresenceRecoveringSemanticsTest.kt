@@ -79,6 +79,10 @@ class ConferencePresenceRecoveringSemanticsTest {
             nowMs = now,
             recoveringModuleIds = setOf("M03")
         )
-        assertEquals(setOf("M03"), projection.recoveringPeers)
+        assertEquals(
+            "fresh connected media is not covered by a stale recovering mark",
+            emptySet<String>(),
+            projection.recoveringPeers,
+        )
     }
 }

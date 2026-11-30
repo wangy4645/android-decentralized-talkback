@@ -60,6 +60,7 @@ import com.talkback.core.model.GroupSessionPayload
 import com.talkback.core.model.MembershipSnapshot
 import com.talkback.core.model.MeshSessionMode
 import com.talkback.core.model.HelloPayload
+import com.talkback.core.model.ConferenceStarMediaFactsDigest
 import com.talkback.core.model.StarMediaFactDigest
 import com.talkback.core.model.ModuleId
 import com.talkback.core.model.RecoveryHandlerOutcome
@@ -6642,7 +6643,6 @@ class TalkbackCoordinator(
         val hostId = session.initiatorModuleId?.value ?: return null
         val members = meshRoster(session).map { it.moduleId.value }.distinct()
         if (members.isEmpty()) return null
-        val rankingCandidate = electAnchorRoles(memberModuleIds(session))?.primary?.value
         val currentMode = when (session.mediaTopology) {
             GroupMediaTopology.ANCHOR -> ConferenceTopologyMode.ANCHOR
             GroupMediaTopology.MESH -> ConferenceTopologyMode.MESH
@@ -6654,7 +6654,6 @@ class TalkbackCoordinator(
                 threshold = anchorThresholdFor(session),
                 currentTopologyMode = currentMode,
                 currentAnchorId = session.anchorModuleId?.value,
-                rankingCandidateAnchorId = rankingCandidate
             )
         )
         val input = AnchorAdmissionDecisionInput(
@@ -6948,7 +6947,6 @@ class TalkbackCoordinator(
     private fun projectConferencePresenceFromTopologySnapshot(
         session: TalkbackSession
     ): ConferencePresenceProjection {
-        tryPublishConferenceTopologySnapshot(session, "presence_read")
         val topology = conferenceTopologyAuthority.currentSnapshot(session.id)
             ?: return ConferencePresenceProjection(joinedCount = 0, connectedCount = 0)
         when (val bind = ConferenceTopologyReadBind.bindDownstreamView(topology)) {
@@ -6976,15 +6974,8 @@ class TalkbackCoordinator(
         val edgeFacts = conferenceEdgeRecoveryController.factsForSession(session.id)
         val nowMs = System.currentTimeMillis()
         val ice = connectedMeshPeerIds(session)
-        val localFacts = ConferencePresenceFactsAdapter.incidentFactsFromLocalIce(
-            topology = topology,
-            localModuleId = localModuleId.value,
-            iceConnectedRemoteIds = ice,
-            producedAtMs = nowMs
-        )
-        for (fact in localFacts) {
-            perEdgeMediaFacts.upsert(topology, fact, nowMs)
-        }
+        perEdgeMediaFacts.renewExpiredUsableFactsForTopology(topology, nowMs)
+        val storedFacts = perEdgeMediaFacts.facts(session.id)
         val observed = ConferencePresenceFactsAdapter.projectFromObservation(
             conferenceId = read.conferenceId,
             producerModuleId = read.producerModuleId,
@@ -6996,7 +6987,7 @@ class TalkbackCoordinator(
             iceConnectedRemoteIds = ice,
             mediaUnavailableRemoteIds = edgeFacts.mediaUnavailableRemoteModuleIds,
             topology = topology,
-            perEdgeFacts = perEdgeMediaFacts.facts(session.id),
+            perEdgeFacts = storedFacts,
             nowMs = nowMs
         )
         return ConferencePresenceProjector.compose(
@@ -7018,16 +7009,16 @@ class TalkbackCoordinator(
         }
     }
 
-    private fun starMediaFactsForHello(): List<StarMediaFactDigest> {
-        val session = sessions.values.firstOrNull {
+    private fun starMediaFactsForHello(): ConferenceStarMediaFactsDigest? {
+        val session = sessions.values.singleOrNull {
             it.type == SessionType.CONFERENCE &&
                 it.accepted &&
                 it.mediaTopology == GroupMediaTopology.ANCHOR
-        } ?: return emptyList()
-        val topology = conferenceTopologyAuthority.currentSnapshot(session.id) ?: return emptyList()
-        if (topology.topologyMode != ConferenceTopologyMode.ANCHOR) return emptyList()
+        } ?: return null
+        val topology = conferenceTopologyAuthority.currentSnapshot(session.id) ?: return null
+        if (topology.topologyMode != ConferenceTopologyMode.ANCHOR) return null
         val ice = connectedMeshPeerIds(session)
-        return ConferencePresenceFactsAdapter.incidentFactsFromLocalIce(
+        val facts = ConferencePresenceFactsAdapter.incidentFactsFromLocalIce(
             topology = topology,
             localModuleId = localModuleId.value,
             iceConnectedRemoteIds = ice,
@@ -7038,27 +7029,55 @@ class TalkbackCoordinator(
                 usable = fact.usable
             )
         }
+        return ConferenceStarMediaFactsDigest(
+            conferenceId = topology.conferenceId,
+            anchorModuleId = topology.anchorId ?: return null,
+            anchorEpoch = topology.anchorEpoch,
+            meshGeneration = topology.meshGeneration,
+            facts = facts
+        )
+    }
+
+    /** ICE / route observation only — never from UI presence reads. */
+    private fun recordLocalIceEdgeFacts(session: TalkbackSession, nowMs: Long = System.currentTimeMillis()) {
+        if (session.type != SessionType.CONFERENCE || !session.accepted) return
+        val topology = conferenceTopologyAuthority.currentSnapshot(session.id) ?: return
+        if (topology.topologyMode != ConferenceTopologyMode.ANCHOR) return
+        val ice = connectedMeshPeerIds(session)
+        val localFacts = ConferencePresenceFactsAdapter.incidentFactsFromLocalIce(
+            topology = topology,
+            localModuleId = localModuleId.value,
+            iceConnectedRemoteIds = ice,
+            producedAtMs = nowMs
+        )
+        for (fact in localFacts) {
+            perEdgeMediaFacts.upsertLocalIceObservation(topology, fact, nowMs)
+        }
     }
 
     private fun ingestStarMediaFactsFromHello(payload: HelloPayload, nowMs: Long) {
-        if (payload.starMediaFacts.isEmpty()) return
-        val anchor = payload.primaryModuleId ?: return
-        val session = sessions.values.firstOrNull {
-            it.type == SessionType.CONFERENCE &&
-                it.accepted &&
-                it.channelId == payload.channelId
+        val digest = payload.conferenceStarMediaFacts ?: return
+        val session = sessions[digest.conferenceId]?.takeIf {
+            it.type == SessionType.CONFERENCE && it.accepted
         } ?: return
         val topology = conferenceTopologyAuthority.currentSnapshot(session.id) ?: return
-        for (digest in payload.starMediaFacts) {
-            val edge = runCatching { MediaEdge(anchor, digest.spokeModuleId) }.getOrNull() ?: continue
+        if (topology.topologyMode != ConferenceTopologyMode.ANCHOR ||
+            topology.anchorId != digest.anchorModuleId ||
+            topology.anchorEpoch != digest.anchorEpoch ||
+            topology.meshGeneration != digest.meshGeneration ||
+            payload.moduleId != digest.anchorModuleId
+        ) return
+        for (factDigest in digest.facts) {
+            if (factDigest.spokeModuleId !in topology.members) continue
+            val edge = runCatching { MediaEdge(digest.anchorModuleId, factDigest.spokeModuleId) }.getOrNull() ?: continue
             val fact = PerEdgeMediaUsabilityFact(
                 conferenceId = topology.conferenceId,
-                anchorEpoch = payload.anchorEpoch,
-                meshGeneration = payload.meshGeneration,
+                anchorEpoch = digest.anchorEpoch,
+                meshGeneration = digest.meshGeneration,
                 producedAtMs = nowMs,
                 producerModuleId = payload.moduleId,
                 edge = edge,
-                usable = digest.usable
+                usable = factDigest.usable
             )
             perEdgeMediaFacts.upsert(topology, fact, nowMs)
         }
@@ -18701,7 +18720,7 @@ class TalkbackCoordinator(
             meshGeneration = digest?.meshGeneration ?: 0L,
             memberHash = digest?.memberHash ?: 0,
             floorSnapshot = floorSnapshot,
-            starMediaFacts = starMediaFactsForHello(),
+            conferenceStarMediaFacts = starMediaFactsForHello(),
             meshTrust =
                 groupEstablishmentHelloTrust?.buildLocalHelloDigest()
                     ?: meshHelloPeerTrustSupplement?.buildLocalHelloDigest(),
@@ -19194,6 +19213,11 @@ class TalkbackCoordinator(
             val prevIce = qosMonitor.snapshot(scope, remoteModuleId)?.iceState
             qosMonitor.updateIceState(scope, remoteModuleId, state)
             log("ICE $remoteModuleId scope=$scope state=$state ${qosMonitor.formatSummary()}")
+            if (scope == MediaBearerScope.CONFERENCE) {
+                sessions.values
+                    .filter { it.type == SessionType.CONFERENCE && it.accepted }
+                    .forEach { recordLocalIceEdgeFacts(it) }
+            }
             maybeEmitIceTopologySnapshot(remoteModuleId)
             if (scope == MediaBearerScope.GROUP) {
                 edgeLinkShadowFactForPeer(

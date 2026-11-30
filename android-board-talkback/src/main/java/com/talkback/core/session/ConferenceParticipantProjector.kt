@@ -9,7 +9,8 @@ import com.talkback.core.session.failure.ConferenceFailureTerminal
 /**
  * Read-only Conference participant projections (R32/R44). No side effects.
  *
- * Separates roster facts from UI-visible participant presence.
+ * Membership (invite ACCEPTED, not left) is the list domain.
+ * Pairwise media is a status overlay only — ANCHOR has no spoke-to-spoke ICE.
  */
 object ConferenceParticipantProjector {
 
@@ -116,13 +117,12 @@ object ConferenceParticipantProjector {
     internal fun displayStateForRemote(view: MemberView, left: Boolean): ConferenceParticipantDisplayState? {
         if (left) return null
         if (view.invite != InviteState.ACCEPTED) return null
-        if (view.media == MediaState.NONE) return null
         return when (view.media) {
             MediaState.CONNECTING -> ConferenceParticipantDisplayState.VISIBLE_CONNECTING
-            MediaState.CONNECTED -> ConferenceParticipantDisplayState.VISIBLE_CONNECTED
+            MediaState.CONNECTED,
+            MediaState.NONE -> ConferenceParticipantDisplayState.VISIBLE_CONNECTED
             MediaState.RECONNECTING -> ConferenceParticipantDisplayState.VISIBLE_RECONNECTING
             MediaState.FAILED -> ConferenceParticipantDisplayState.VISIBLE_FAILED
-            MediaState.NONE -> null
         }
     }
 
@@ -132,8 +132,7 @@ object ConferenceParticipantProjector {
                 view.moduleId !in input.leftModuleIds &&
                 (
                     view.invite == InviteState.INVITING ||
-                        view.invite == InviteState.RINGING ||
-                        (view.invite == InviteState.ACCEPTED && view.media == MediaState.NONE)
+                        view.invite == InviteState.RINGING
                     )
         }
 

@@ -58,7 +58,9 @@ object ConferenceAnchorDecisionObservability {
             input.currentAnchorId in input.members.distinct() &&
             decision.anchorId == input.currentAnchorId
         if (preserved) return LogReason.PRESERVED_ANCHOR
-        return LogReason.RANKING_CANDIDATE
+        // RUN has no channel-ranking fallback for conferences. A non-CREATE
+        // admission can only preserve a conference-owned anchor.
+        return LogReason.PRESERVED_ANCHOR
     }
 
     fun eventForAdmission(

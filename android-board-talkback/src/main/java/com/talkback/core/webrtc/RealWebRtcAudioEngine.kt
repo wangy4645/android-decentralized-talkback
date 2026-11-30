@@ -14,6 +14,7 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RTCStats
 import org.webrtc.RTCStatsReport
 import org.webrtc.RtpReceiver
+import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
@@ -73,6 +74,10 @@ class RealWebRtcAudioEngine(
     private var negotiationSettlingState = NegotiationSettling.NONE
     @Volatile
     private var programRelayMode = ProgramRelayMode.MICROPHONE
+    @Volatile
+    private var installedMicSenderId: String = "none"
+    @Volatile
+    private var installedProgramSenderId: String = "none"
     private var inboundPcmSink: InboundPcmSink? = null
     private var programAudioSource: org.webrtc.AudioSource? = null
     private var programAudioTrack: AudioTrack? = null
@@ -142,9 +147,11 @@ class RealWebRtcAudioEngine(
         ) { "Failed to create PeerConnection" }
 
         localAudioTrack = SharedLocalAudio.acquireLocalTrack(peerConnectionFactory)
-        peerConnection.addTrack(
-            localAudioTrack,
-            listOf("tb_stream")
+        installedMicSenderId = copySenderId(
+            peerConnection.addTrack(
+                localAudioTrack,
+                listOf("tb_stream")
+            )
         )
         SharedLocalAudio.notePeerAttached()
         localAudioTrack.setEnabled(false)
@@ -511,27 +518,39 @@ class RealWebRtcAudioEngine(
     }
 
     override fun programSenderSnapshot(): ProgramSenderSnapshot? {
-        warnJni("programSenderSnapshot")
         if (released) return ProgramSenderSnapshot.NONE
-        return runCatching {
-            val programId = programAudioTrack?.id() ?: "none"
-            val micId = localAudioTrack.id()
-            val audioSenders = peerConnection.senders.filter { sender ->
-                sender.track()?.kind() == MediaStreamTrack.AUDIO_TRACK_KIND
-            }
-            val sender = audioSenders.firstOrNull { it.track()?.id() == programId }
-                ?: audioSenders.firstOrNull { it.track()?.id() == micId }
-                ?: audioSenders.firstOrNull()
-            val track = sender?.track()
-            ProgramSenderSnapshot(
-                senderId = sender?.id() ?: "none",
-                currentTrackId = track?.id() ?: "none",
+        val programId = programAudioTrack?.id() ?: "none"
+        return when (programRelayMode) {
+            ProgramRelayMode.PROGRAM -> installedTrackSnapshot(
+                senderId = installedProgramSenderId,
+                track = programAudioTrack,
                 expectedTrackId = programId,
-                enabled = track?.enabled() == true,
-                readyState = track?.state()?.name ?: "none",
-                lastReplaceAt = "none"
             )
-        }.getOrElse { ProgramSenderSnapshot.NONE }
+            ProgramRelayMode.MICROPHONE -> installedTrackSnapshot(
+                senderId = installedMicSenderId,
+                track = localAudioTrack,
+                expectedTrackId = programId,
+            )
+        }
+    }
+
+    private fun installedTrackSnapshot(
+        senderId: String,
+        track: AudioTrack?,
+        expectedTrackId: String,
+    ): ProgramSenderSnapshot {
+        return ProgramSenderSnapshot(
+            senderId = senderId,
+            currentTrackId = track?.id() ?: "none",
+            expectedTrackId = expectedTrackId,
+            enabled = track?.enabled() == true,
+            readyState = track?.state()?.name ?: "none",
+            lastReplaceAt = "none",
+        )
+    }
+
+    private fun copySenderId(sender: RtpSender?): String {
+        return runCatching { sender?.id() }.getOrNull()?.takeIf { it.isNotBlank() } ?: "none"
     }
 
     override fun setBulkDataChannelMessageListener(listener: ((ByteArray) -> Unit)?) {
@@ -587,6 +606,8 @@ class RealWebRtcAudioEngine(
         programAudioTrack = null
         programAudioSource = null
         programCapturerObserver = null
+        installedProgramSenderId = "none"
+        installedMicSenderId = "none"
         pendingRemoteCandidates.clear()
         MediaObservabilityLog.pcCloseEnter(moduleTag)
         runCatching { peerConnection.close() }
@@ -748,7 +769,9 @@ class RealWebRtcAudioEngine(
         if (programAudioTrack != null) return
         val source = peerConnectionFactory.createAudioSource(MediaConstraints())
         val track = peerConnectionFactory.createAudioTrack("tb_program_${hashCode()}", source)
-        peerConnection.addTrack(track, listOf("tb_program"))
+        installedProgramSenderId = copySenderId(
+            peerConnection.addTrack(track, listOf("tb_program"))
+        )
         track.setEnabled(false)
         programAudioSource = source
         programAudioTrack = track

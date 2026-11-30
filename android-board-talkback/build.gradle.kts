@@ -266,6 +266,13 @@ android {
                     "com/talkback/core/conference/lifecycle/ConferenceInboundHangupDecisionTest.kt",
                     "com/talkback/governance/transition/MeetingStartTerminalHandoffDeskTest.kt",
                 ),
+            "presenceStarDeskOnly" to
+                listOf(
+                    "com/talkback/core/session/ConferencePresenceStarReadContractTest.kt",
+                    "com/talkback/core/session/ConferencePresenceRecoveringSemanticsTest.kt",
+                    "com/talkback/core/session/ConferencePresenceAnchorViaAnchorTest.kt",
+                    "com/talkback/core/session/ConferencePerEdgeMediaFactPFixturesTest.kt",
+                ),
             "edgeLinkDeskOnly" to
                 listOf(
                     "com/talkback/core/session/edge/**",

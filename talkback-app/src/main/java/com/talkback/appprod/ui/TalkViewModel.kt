@@ -2052,60 +2052,10 @@ class TalkViewModel(
         if (conferenceActive) {
             val presence = session?.conferencePresenceProjection
             val localModuleId = moduleIdFromKey(localRawKey)
-            val visibleParticipants = session?.visibleParticipants.orEmpty()
-            val activeSession = session
-            if (presence != null && activeSession != null && visibleParticipants.isNotEmpty()) {
-                val failureModuleIds = ConferencePresenceUiFuse.classifiedFailureModuleIds(visibleParticipants)
-                val participantFacts = visibleParticipants.map { participant ->
-                    MeetingPresenceDisplay.ParticipantPresentationFacts(
-                        sessionId = activeSession.sessionId,
-                        moduleId = participant.moduleId,
-                        isLocal = participant.isLocal,
-                        displayState = participant.displayState,
-                        isRecoveringPeer = participant.moduleId in presence.recoveringPeers &&
-                            participant.moduleId !in failureModuleIds,
-                        mediaUnavailablePeer = edgeMediaUnavailablePeer(
-                            runtime,
-                            activeSession.sessionId,
-                            participant.moduleId
-                        ),
-                        speaking = speakingModuleId != null &&
-                            speakingModuleId.equals(participant.moduleId, ignoreCase = true),
-                    )
-                }
-                val conferenceUi = MeetingPresenceDisplay.renderConferencePresence(
-                    context = localizedContext,
-                    presence = presence,
-                    participantFacts = participantFacts,
-                    localCaptureBlocked = conferenceMuted
-                )
-                val presentationByModule = conferenceUi.participantStates.associateBy { it.moduleId }
-                visibleParticipants.forEach { participant ->
-                    val moduleId = participant.moduleId
-                    if (moduleId in seenModules) return@forEach
-                    seenModules.add(moduleId)
-                    val displayKey = roster.firstOrNull { moduleIdFromKey(it.endpointKey) == moduleId }?.endpointKey
-                        ?: runtime.primaryEndpointIdForModule(moduleId)?.let { "$moduleId-$it" }
-                        ?: activeSession.memberKeys.firstOrNull { moduleIdFromKey(it) == moduleId }
-                        ?: participant.key
-                    val presentation = presentationByModule[moduleId] ?: return@forEach
-                    addItem(
-                        EndpointUiItem(
-                            key = displayKey,
-                            displayLabel = if (presentation.isLocal) {
-                                localYouLabel(displayKey)
-                            } else {
-                                moduleLabel(displayKey)
-                            },
-                            status = presentation.endpointStatus,
-                            signalBars = ConferenceEndpointStatusMapper.signalBarsFor(
-                                presentation.endpointStatus
-                            ),
-                            isLocal = presentation.isLocal
-                        )
-                    )
-                }
-            } else if (presence != null && presence.participants.isNotEmpty()) {
+            val joinedPresence = presence?.participants.orEmpty()
+                .filter { it.membership == CppMembership.JOINED }
+            // List domain is CPP JOINED (same as the pill), not pairwise invite/media.
+            if (presence != null && joinedPresence.isNotEmpty()) {
                 val conferenceUi = MeetingPresenceDisplay.renderFromProjection(
                     context = localizedContext,
                     projection = presence,
@@ -2114,9 +2064,7 @@ class TalkViewModel(
                     localCaptureBlocked = conferenceMuted
                 )
                 val presentationByModule = conferenceUi.participantStates.associateBy { it.moduleId }
-                presence.participants
-                    .filter { it.membership == CppMembership.JOINED }
-                    .forEach { record ->
+                joinedPresence.forEach { record ->
                         val moduleId = record.moduleId
                         if (moduleId in seenModules) return@forEach
                         seenModules.add(moduleId)

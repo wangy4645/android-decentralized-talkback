@@ -70,7 +70,10 @@ object ConferencePresenceProjector {
                 evidence = evidence
             )
         }
-        val recovering = recoveringModuleIds.intersect(canonicalRoster.toSet())
+        val recovering =
+            recoveringModuleIds.intersect(canonicalRoster.toSet()).filterNot { id ->
+                records.any { it.moduleId == id && it.mediaConnected }
+            }.toSet()
         return ParticipantPresenceProjection(participants = records, recoveringPeers = recovering)
     }
 

@@ -113,7 +113,16 @@ object ConferencePresenceFactsAdapter {
             iceConnectedRemoteIds = iceConnectedRemoteIds,
             producedAtMs = nowMs
         )
-        val facts = localFacts + perEdgeFacts
+        // Stored observations win only when they are still valid for this topology
+        // generation and edge. Expired held facts must not block live local ICE fill.
+        val staleAfterMs = ConferencePresenceProjector.DEFAULT_STALE_AFTER_MS
+        val heldOccupiesLive = { held: PerEdgeMediaUsabilityFact, live: PerEdgeMediaUsabilityFact ->
+            ConferencePerEdgeMediaFactContract.isValidFact(topology, held, nowMs, staleAfterMs) &&
+                occupiesCurrentTopologyEdge(held, live, topology)
+        }
+        val facts = perEdgeFacts + localFacts.filter { live ->
+            perEdgeFacts.none { held -> heldOccupiesLive(held, live) }
+        }
         val input = ConferencePerEdgeMediaFactInput(
             snapshot = topology,
             localModuleId = localModuleId,
@@ -142,6 +151,16 @@ object ConferencePresenceFactsAdapter {
         }
         return CppAnchorPresenceMediaBuild(media, reconnecting)
     }
+
+    internal fun occupiesCurrentTopologyEdge(
+        stored: PerEdgeMediaUsabilityFact,
+        live: PerEdgeMediaUsabilityFact,
+        topology: ConferenceTopologySnapshot,
+    ): Boolean =
+        stored.edge == live.edge &&
+            stored.conferenceId == topology.conferenceId &&
+            stored.anchorEpoch == topology.anchorEpoch &&
+            stored.meshGeneration == topology.meshGeneration
 
     fun incidentFactsFromLocalIce(
         topology: ConferenceTopologySnapshot,

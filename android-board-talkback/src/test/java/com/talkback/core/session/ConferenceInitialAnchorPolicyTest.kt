@@ -27,7 +27,6 @@ class ConferenceInitialAnchorPolicyTest {
         threshold = threshold,
         currentTopologyMode = currentMode,
         currentAnchorId = currentAnchorId,
-        rankingCandidateAnchorId = rankingCandidate
     )
 
     private fun admissionInput(
@@ -143,7 +142,7 @@ class ConferenceInitialAnchorPolicyTest {
     }
 
     @Test
-    fun case4_groupRankingUnchanged_conferencePolicyDoesNotReplaceElect() {
+    fun case4_meshReexpansionUsesInitiatorInsteadOfChannelRanking() {
         val members = listOf(ModuleId("M01"), ModuleId("M02"), ModuleId("M03"), ModuleId("M04"))
         val health = mapOf(
             "M01" to AnchorHealthSnapshot(onlineSinceMs = 0L, charging = false, batteryPercent = 50, updatedMs = 0L),
@@ -153,15 +152,29 @@ class ConferenceInitialAnchorPolicyTest {
         )
         assertEquals("M02", AnchorRanking.elect(members, health, nowMs = 0L)?.primary?.value)
 
-        val runResolved = ConferenceInitialAnchorPolicy.resolve(
+        val reexpanded = ConferenceInitialAnchorPolicy.resolve(
             policyInput(
-                currentMode = ConferenceTopologyMode.ANCHOR,
+                initiator = "M03",
+                currentMode = ConferenceTopologyMode.MESH,
                 currentAnchorId = null,
                 rankingCandidate = "M02"
             )
         )
-        assertEquals(ConferenceInitialAnchorPolicy.Phase.RUN, runResolved.phase)
-        assertEquals("M02", runResolved.candidateAnchorId)
+        assertEquals(ConferenceInitialAnchorPolicy.Phase.CREATE, reexpanded.phase)
+        assertEquals("M03", reexpanded.candidateAnchorId)
+        assertEquals(ConferenceInitialAnchorPolicy.Reason.INITIAL_ANCHOR_POLICY, reexpanded.reason)
+
+        val running = ConferenceInitialAnchorPolicy.resolve(
+            policyInput(
+                initiator = "M03",
+                currentMode = ConferenceTopologyMode.ANCHOR,
+                currentAnchorId = "M03",
+                rankingCandidate = "M02"
+            )
+        )
+        assertEquals(ConferenceInitialAnchorPolicy.Phase.RUN, running.phase)
+        assertEquals("M03", running.candidateAnchorId)
+        assertEquals(ConferenceInitialAnchorPolicy.Reason.PRESERVE_CONFERENCE_ANCHOR, running.reason)
         assertTrue(
             ConferenceInitialAnchorPolicy.isCreateFirstAnchorAdmission(
                 policyInput(currentMode = ConferenceTopologyMode.MESH)
