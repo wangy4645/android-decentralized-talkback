@@ -51,6 +51,7 @@ class PostMeetingChannelGroupRecoveryDeskTest {
         nodeM03 = TestTalkbackNode(context, m03, 50503, hub, peers)
         listOf(nodeM01, nodeM02, nodeM03).forEach { node ->
             node.start()
+            node.runtime.testEnableGroupRecoveryObserve(true)
             node.runtime.configureChannelMembership(channelId, allMembers)
         }
         Thread.sleep(200L)
@@ -58,9 +59,10 @@ class PostMeetingChannelGroupRecoveryDeskTest {
 
     @After
     fun tearDown() {
-        nodeM01.stop()
-        nodeM02.stop()
-        nodeM03.stop()
+        listOf(nodeM01, nodeM02, nodeM03).forEach { node ->
+            node.runtime.testEnableGroupRecoveryObserve(false)
+            node.stop()
+        }
     }
 
     @Test
@@ -450,10 +452,7 @@ class PostMeetingChannelGroupRecoveryDeskTest {
     }
 
     private fun waitNaturalRecoverySlice(sliceMs: Long) {
-        listOf(nodeM01, nodeM02, nodeM03).forEach {
-            it.refreshDiscovery()
-            it.runtime.rebroadcastHello()
-        }
+        listOf(nodeM01, nodeM02, nodeM03).forEach { it.refreshDiscovery() }
         Thread.sleep(sliceMs)
     }
 

@@ -2455,9 +2455,12 @@ class TalkbackCoordinator(
     internal var testLatePeerAdmitInvokeCount: Int = 0
     @Volatile
     internal var testReconcileGroupMeshInternalInvocationCount: Int = 0
+    @Volatile
+    private var testGroupRecoveryObserveEnabled: Boolean = false
     private val testGroupRecoveryObserveEvents =
         java.util.Collections.synchronizedList(mutableListOf<TestGroupRecoveryObserveEvent>())
     private val testGroupRecoveryObserveSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    private val testGroupRecoveryObserveMaxEvents = 256
     private val lastPlaybackEnabledBySession = ConcurrentHashMap<String, Boolean>()
     private val lastEnsureCanonicalInviteMsByModule = ConcurrentHashMap<String, Long>()
     private val lastE4RejoinInviteMsByModule = ConcurrentHashMap<String, Long>()
@@ -2640,8 +2643,14 @@ class TalkbackCoordinator(
     }
 
     private fun observeGroupRecovery(kind: String, label: String, detail: String = "") {
+        if (!testGroupRecoveryObserveEnabled) return
         val seq = testGroupRecoveryObserveSeq.incrementAndGet()
-        testGroupRecoveryObserveEvents.add(TestGroupRecoveryObserveEvent(seq, kind, label, detail))
+        synchronized(testGroupRecoveryObserveEvents) {
+            testGroupRecoveryObserveEvents.add(TestGroupRecoveryObserveEvent(seq, kind, label, detail))
+            while (testGroupRecoveryObserveEvents.size > testGroupRecoveryObserveMaxEvents) {
+                testGroupRecoveryObserveEvents.removeAt(0)
+            }
+        }
     }
 
     private fun observeReconcileExit(channelId: String, exit: String) {
@@ -3784,6 +3793,14 @@ class TalkbackCoordinator(
 
     internal fun testReconcileGroupMeshInternalInvocationCount(): Int =
         runOnCoordinatorSync { testReconcileGroupMeshInternalInvocationCount }
+
+    internal fun testEnableGroupRecoveryObserve(enabled: Boolean = true) = runOnCoordinatorSync {
+        testGroupRecoveryObserveEnabled = enabled
+        if (!enabled) {
+            testGroupRecoveryObserveEvents.clear()
+            testGroupRecoveryObserveSeq.set(0)
+        }
+    }
 
     internal fun testGroupRecoveryObserveEvents(): List<TestGroupRecoveryObserveEvent> =
         runOnCoordinatorSync { testGroupRecoveryObserveEvents.toList() }

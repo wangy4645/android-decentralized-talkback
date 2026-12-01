@@ -576,6 +576,10 @@ class TalkbackRuntime(
     internal fun testReconcileGroupMeshInternalInvocationCount(): Int =
         runCatching { coordinator.testReconcileGroupMeshInternalInvocationCount() }.getOrDefault(0)
 
+    internal fun testEnableGroupRecoveryObserve(enabled: Boolean = true) {
+        runCatching { coordinator.testEnableGroupRecoveryObserve(enabled) }
+    }
+
     internal fun testGroupRecoveryObserveEvents(): List<TestGroupRecoveryObserveEvent> =
         runCatching { coordinator.testGroupRecoveryObserveEvents() }.getOrDefault(emptyList())
 
@@ -635,10 +639,6 @@ class TalkbackRuntime(
 
     fun refreshStaleConferenceSession(channelId: String) {
         runCatching { coordinator.refreshStaleConferenceSession(channelId) }
-    }
-
-    fun rebroadcastHello() {
-        runCatching { coordinator.rebroadcastHello() }
     }
 
     fun upsertLocalEndpoint(
