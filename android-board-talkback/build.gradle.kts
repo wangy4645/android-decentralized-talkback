@@ -183,6 +183,13 @@ android {
                     "com/talkback/core/session/ConferenceRuntimeProjectorTest.kt",
                     "com/talkback/core/session/GroupMembershipSupportTest.kt",
                 ),
+            "conferenceMembershipSnapshotAuthorityDeskOnly" to
+                listOf(
+                    "com/talkback/app/ConferenceMembershipSnapshotAuthorityDeskTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "authorityDigestPlaneDeskOnly" to
                 listOf(
                     "com/talkback/core/model/AuthorityDigestFreshnessTest.kt",

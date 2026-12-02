@@ -7088,15 +7088,23 @@ class TalkbackCoordinator(
     private fun projectConferencePresenceFromTopologySnapshot(
         session: TalkbackSession
     ): ConferencePresenceProjection {
+        val roster = (meshRoster(session).map { it.moduleId.value } + localModuleId.value).distinct()
+        fun membershipOnly() = ConferencePresenceProjector.compose(
+            conferenceId = session.id,
+            canonicalRoster = roster,
+            currentAnchorEpoch = session.anchorEpoch,
+            snapshot = null,
+            nowMs = System.currentTimeMillis()
+        ).toConferencePresenceProjection()
         val topology = conferenceTopologyAuthority.currentSnapshot(session.id)
-            ?: return ConferencePresenceProjection(joinedCount = 0, connectedCount = 0)
+            ?: return membershipOnly()
         when (val bind = ConferenceTopologyReadBind.bindDownstreamView(topology)) {
             is ConferenceTopologyConsistencyContract.BindResult.Rejected -> {
                 log(
                     "WARN ${sessionTag(session)} CONFERENCE_TOPOLOGY_DOWNSTREAM_REJECTED " +
                         "context=presence_read detail=${bind.reason}"
                 )
-                return ConferencePresenceProjection(joinedCount = 0, connectedCount = 0)
+                return membershipOnly()
             }
             is ConferenceTopologyConsistencyContract.BindResult.Ok -> {
                 if (bind.view.presenceReadPath != ConferencePresenceReadPath.ANCHOR_AUTHORITY_SNAPSHOT) {
@@ -7104,14 +7112,11 @@ class TalkbackCoordinator(
                         "WARN ${sessionTag(session)} CONFERENCE_TOPOLOGY_DOWNSTREAM_REJECTED " +
                             "context=presence_read detail=unexpected read path ${bind.view.presenceReadPath}"
                     )
-                    return ConferencePresenceProjection(joinedCount = 0, connectedCount = 0)
+                    return membershipOnly()
                 }
             }
         }
         val read = ConferenceTopologyReadBind.presenceReadInput(topology)
-        if (read.canonicalRoster.isEmpty()) {
-            return ConferencePresenceProjection(joinedCount = 0, connectedCount = 0)
-        }
         val edgeFacts = conferenceEdgeRecoveryController.factsForSession(session.id)
         val nowMs = System.currentTimeMillis()
         val ice = connectedMeshPeerIds(session)
@@ -7133,7 +7138,7 @@ class TalkbackCoordinator(
         )
         return ConferencePresenceProjector.compose(
             conferenceId = read.conferenceId,
-            canonicalRoster = read.canonicalRoster,
+            canonicalRoster = roster,
             currentAnchorEpoch = read.anchorEpoch,
             snapshot = observed.snapshot,
             nowMs = nowMs,
@@ -9519,7 +9524,8 @@ class TalkbackCoordinator(
         fromPeer: PeerTarget,
         memberModuleIds: List<String>,
         rosterEpoch: Long,
-        anchorEpoch: Long = 0L
+        anchorEpoch: Long = 0L,
+        sessionMode: MeshSessionMode = MeshSessionMode.GROUP,
     ): Boolean = runOnCoordinatorSync {
         val local = localEndpointAddress() ?: return@runOnCoordinatorSync false
         val caller = EndpointAddress(ModuleId(callerModuleId), EndpointId("E01"))
@@ -9539,7 +9545,8 @@ class TalkbackCoordinator(
             floorAuthorityModuleId = callerModuleId,
             rosterEpoch = rosterEpoch,
             rejoin = true,
-            membershipSnapshot = snapshot
+            membershipSnapshot = snapshot,
+            sessionMode = sessionMode,
         ).encode()
         val signal = buildSignedEnvelope(
             SignalType.GROUP_INVITE,
@@ -9550,6 +9557,121 @@ class TalkbackCoordinator(
         )
         handleGroupInvite(signal, fromPeer)
         true
+    }
+
+    /**
+     * Desk: co-channel GROUP (channel membership authority) + CONFERENCE (meeting host
+     * as list authority) so snapshot apply must not confuse the two planes.
+     */
+    internal fun testPrepareConferenceMembershipSnapshotAuthorityDesk(
+        channelId: String,
+        groupSessionId: String,
+        conferenceSessionId: String,
+        groupAuthorityModuleId: String,
+        conferenceHostModuleId: String,
+        groupMemberModuleIds: List<String>,
+        conferenceMemberModuleIds: List<String>,
+        conferenceRosterEpoch: Long,
+        leftModuleIds: Set<String> = emptySet(),
+    ) = runOnCoordinatorSync {
+        val local = localEndpointAddress() ?: return@runOnCoordinatorSync
+        val groupMembers =
+            groupMemberModuleIds.map { EndpointAddress(ModuleId(it), EndpointId("E01")) }
+        channelManager.replaceMembers(channelId, groupMembers.map { it.moduleId })
+        val groupSession = TalkbackSession(groupSessionId, SessionType.GROUP, local, channelId)
+        freezeChannelMemberSnapshot(groupSession)
+        groupSession.localInitiated = groupMemberModuleIds.contains(local.moduleId.value)
+        groupSession.initiatorModuleId = ModuleId(groupAuthorityModuleId)
+        groupSession.floorAuthorityModuleId = ModuleId(groupAuthorityModuleId)
+        groupSession.accepted = true
+        groupSession.rosterEpoch = 1L
+        groupSession.anchorModuleId = ModuleId(groupAuthorityModuleId)
+        GroupMembershipSupport.applyGroupMembersList(groupSession, groupMembers)
+        groupMembers.filter { it.moduleId != local.moduleId }.forEach { remote ->
+            discoveredByModule[remote.moduleId.value]?.let { peer ->
+                groupSession.remotePeersByModule[remote.moduleId.value] = peer
+            }
+        }
+        sessions[groupSessionId] = groupSession
+        enterChannelMode(channelId, ChannelMode.GROUP_PTT, groupAuthorityModuleId)
+
+        val seedMemberIds = (conferenceMemberModuleIds + leftModuleIds).distinct()
+        val seedMembers =
+            seedMemberIds.map { EndpointAddress(ModuleId(it), EndpointId("E01")) }
+        val members =
+            conferenceMemberModuleIds.map { EndpointAddress(ModuleId(it), EndpointId("E01")) }
+        val session = TalkbackSession(conferenceSessionId, SessionType.CONFERENCE, local, channelId)
+        freezeChannelMemberSnapshot(session)
+        session.localInitiated = local.moduleId.value == conferenceHostModuleId
+        session.initiatorModuleId = ModuleId(conferenceHostModuleId)
+        session.floorAuthorityModuleId = ModuleId(conferenceHostModuleId)
+        session.accepted = true
+        session.rosterEpoch = conferenceRosterEpoch
+        session.mediaTopology = GroupMediaTopology.ANCHOR
+        session.anchorModuleId = ModuleId(conferenceHostModuleId)
+        GroupMembershipSupport.applyGroupMembersList(session, members)
+        seedMembers.filter { it.moduleId != local.moduleId }.forEach { remote ->
+            discoveredByModule[remote.moduleId.value]?.let { peer ->
+                session.remotePeersByModule[remote.moduleId.value] = peer
+            }
+        }
+        sessions[conferenceSessionId] = session
+        conferenceTopologyAuthority.publishAnchorAdmission(
+            AnchorAdmissionInput(
+                conferenceId = conferenceSessionId,
+                hostModuleId = conferenceHostModuleId,
+                anchorId = conferenceHostModuleId,
+                members = seedMemberIds,
+                rosterEpoch = conferenceRosterEpoch
+            )
+        )
+        conferenceParticipantManager.initSession(conferenceSessionId, local, seedMembers)
+        leftModuleIds.forEach { leftId ->
+            conferenceParticipantManager.applyPrune(conferenceSessionId, leftId)
+            session.leftMemberEndpoints[leftId] =
+                EndpointAddress(ModuleId(leftId), EndpointId("E01"))
+        }
+        syncConferenceUiRosterFromMembership(session, members)
+        log(
+            "${sessionTag(session)} Test conference membership snapshot desk seeded " +
+                "host=$conferenceHostModuleId groupAuth=$groupAuthorityModuleId " +
+                "rosterEpoch=$conferenceRosterEpoch members=$conferenceMemberModuleIds " +
+                "left=$leftModuleIds"
+        )
+    }
+
+    internal fun testApplyAcceptedConferenceRoster(sessionId: String, moduleIds: List<String>) =
+        runOnCoordinatorSync {
+            val session = sessions.getValue(sessionId)
+            val members = moduleIds.map { EndpointAddress(ModuleId(it), EndpointId("E01")) }
+            syncConferenceUiRosterFromMembership(session, members, clearReadmittedLeaveTombstones = true)
+        }
+
+    internal fun testConferenceUiRosterModuleIds(sessionId: String): Set<String> =
+        runOnCoordinatorSync {
+            conferenceParticipantManager.roster(sessionId).map { it.moduleId.value }.toSet() +
+                localModuleId.value
+        }
+
+    internal fun testConferenceLeaveTombstoneModuleIds(sessionId: String): Set<String> =
+        runOnCoordinatorSync {
+            conferenceParticipantManager.leftMemberEndpoints(sessionId)?.keys?.toSet().orEmpty()
+        }
+
+    internal fun testGroupSessionRosterEpoch(sessionId: String): Long = runOnCoordinatorSync {
+        sessions[sessionId]?.takeIf { it.type == SessionType.GROUP }?.rosterEpoch ?: -1L
+    }
+
+    internal fun testGroupSessionMemberModuleIds(sessionId: String): Set<String> =
+        runOnCoordinatorSync {
+            sessions[sessionId]
+                ?.takeIf { it.type == SessionType.GROUP }
+                ?.let { GroupMembershipSupport.canonicalMemberModuleIds(it).map { id -> id.value }.toSet() }
+                .orEmpty()
+        }
+
+    internal fun testAcceptedSessionIds(): Set<String> = runOnCoordinatorSync {
+        sessions.values.filter { it.accepted }.map { it.id }.toSet()
     }
 
     internal fun testPreviewPairwiseMeshAdmissionActivation(
@@ -11654,19 +11776,17 @@ class TalkbackCoordinator(
             }
         }
 
-        if (tryHostCounterInviteConference(signal, fromPeer, channelId, sessionType, caller)) {
-            return
-        }
-        if (tryCounterInviteGroupMesh(signal, fromPeer, channelId, sessionType, caller)) {
-            return
-        }
-
-        // ADR-0036 Phase 2.2 Fix-B: membership snapshot carrier is payload-semantic,
-        // not SessionType.GROUP-only (conference recovery sends CONFERENCE-mode invites).
+        // Pure conference roster snapshots must be consumed before host counter-invite /
+        // group counter-invite, or an old sessionId can rejoin-invite the current meeting.
+        // SDP-bearing invites keep the counter-invite-first order below.
         val membershipSnapshot = payload.membershipSnapshot
-        if (membershipSnapshot != null) {
-            val membershipContext = findGroupSessionForMembership(channelId, signal.sessionId)
-                ?: findConferenceSessionForMembership(channelId, signal.sessionId)
+        if (
+            membershipSnapshot != null &&
+            payload.sdp.isBlank() &&
+            sessionType == SessionType.CONFERENCE
+        ) {
+            val membershipContext =
+                resolveMembershipSnapshotTargetSession(channelId, signal.sessionId, sessionType)
             if (membershipContext != null) {
                 log(
                     "MEMBERSHIP_SNAPSHOT_APPLY_DISPATCH channel=$channelId " +
@@ -11675,16 +11795,45 @@ class TalkbackCoordinator(
                         "from=${caller.moduleId.value} sessionId=${signal.sessionId} " +
                         "rosterEpoch=${membershipSnapshot.rosterEpoch}"
                 )
-                if (tryApplyMembershipSnapshotInvite(signal, fromPeer, payload)) {
-                    return
-                }
+                tryApplyMembershipSnapshotInvite(signal, fromPeer, payload)
             } else {
                 log(
-                    "MEMBERSHIP_SNAPSHOT_APPLY_DISPATCH_REJECTED reason=NO_MEMBERSHIP_CONTEXT " +
+                    "MEMBERSHIP_SNAPSHOT_APPLY_DISPATCH_REJECTED " +
+                        "reason=CONFERENCE_SNAPSHOT_NO_EXACT_TARGET " +
                         "channel=$channelId payloadSessionType=${sessionType.name} " +
                         "from=${caller.moduleId.value} sessionId=${signal.sessionId}"
                 )
             }
+            return
+        }
+
+        if (tryHostCounterInviteConference(signal, fromPeer, channelId, sessionType, caller)) {
+            return
+        }
+        if (tryCounterInviteGroupMesh(signal, fromPeer, channelId, sessionType, caller)) {
+            return
+        }
+
+        // Pure GROUP roster snapshots (blank SDP) after counter-invite gates.
+        if (membershipSnapshot != null && payload.sdp.isBlank()) {
+            val membershipContext =
+                resolveMembershipSnapshotTargetSession(channelId, signal.sessionId, sessionType)
+            if (membershipContext != null) {
+                log(
+                    "MEMBERSHIP_SNAPSHOT_APPLY_DISPATCH channel=$channelId " +
+                        "membershipContext=${membershipContext.type.name} " +
+                        "payloadSessionType=${sessionType.name} " +
+                        "from=${caller.moduleId.value} sessionId=${signal.sessionId} " +
+                        "rosterEpoch=${membershipSnapshot.rosterEpoch}"
+                )
+                tryApplyMembershipSnapshotInvite(signal, fromPeer, payload)
+                return
+            }
+            log(
+                "MEMBERSHIP_SNAPSHOT_APPLY_DISPATCH_REJECTED reason=NO_MEMBERSHIP_CONTEXT " +
+                    "channel=$channelId payloadSessionType=${sessionType.name} " +
+                    "from=${caller.moduleId.value} sessionId=${signal.sessionId}"
+            )
         }
 
         sessions[signal.sessionId]?.let { existing ->
@@ -17744,9 +17893,55 @@ class TalkbackCoordinator(
     private fun findConferenceSessionForMembership(channelId: String, sessionId: String): TalkbackSession? =
         sessions[sessionId]?.takeIf {
             it.type == SessionType.CONFERENCE && it.accepted && it.channelId == channelId
-        } ?: sessions.values.firstOrNull {
-            it.type == SessionType.CONFERENCE && it.accepted && it.channelId == channelId
         }
+
+    /**
+     * Resolve the snapshot target from payload session type.
+     * CONFERENCE: exact [sessionId] + channel + accepted only — never fall back to GROUP.
+     * GROUP: exact id first, then co-channel accepted GROUP.
+     */
+    private fun resolveMembershipSnapshotTargetSession(
+        channelId: String,
+        sessionId: String,
+        payloadSessionType: SessionType,
+    ): TalkbackSession? {
+        when (payloadSessionType) {
+            SessionType.CONFERENCE ->
+                return sessions[sessionId]?.takeIf {
+                    it.type == SessionType.CONFERENCE &&
+                        it.accepted &&
+                        it.channelId == channelId
+                }
+            SessionType.GROUP -> {
+                sessions[sessionId]?.takeIf {
+                    it.type == SessionType.GROUP &&
+                        it.accepted &&
+                        it.channelId == channelId
+                }?.let { return it }
+                return sessions.values.firstOrNull {
+                    it.type == SessionType.GROUP && it.accepted && it.channelId == channelId
+                }
+            }
+            else -> return null
+        }
+    }
+
+    /**
+     * Conference membership-list authority is the bound meeting host, not channel GROUP /
+     * bootstrap primary. Unbound host → null (reject; do not invent from sender/anchor).
+     */
+    private fun resolveConferenceMembershipAuthorityId(session: TalkbackSession): String? {
+        if (session.type != SessionType.CONFERENCE || !session.accepted) return null
+        val canonicalHost =
+            conferenceTopologyAuthority.currentSnapshot(session.id)?.hostModuleId
+                ?.takeIf { it.isNotBlank() }
+        val boundInitiator = session.initiatorModuleId?.value?.takeIf { it.isNotBlank() }
+        if (canonicalHost != null) {
+            if (boundInitiator != null && boundInitiator != canonicalHost) return null
+            return canonicalHost
+        }
+        return boundInitiator
+    }
 
     private fun tryApplyMembershipSnapshotInvite(
         signal: SignalEnvelope,
@@ -17758,11 +17953,27 @@ class TalkbackCoordinator(
         val channelId = payload.channelId
         val members = GroupSessionPayload.parseMembers(payload.members)
         if (members.isEmpty()) return false
-        val groupSession = findGroupSessionForMembership(channelId, signal.sessionId)
-        val conferenceSession = findConferenceSessionForMembership(channelId, signal.sessionId)
-        val session = groupSession ?: conferenceSession ?: return false
+        val payloadSessionType = sessionTypeFromMode(payload.sessionMode)
+        val session =
+            resolveMembershipSnapshotTargetSession(channelId, signal.sessionId, payloadSessionType)
+                ?: return false
         val caller = signal.from
-        val authorityId = resolveMembershipAuthorityIdForChannel(channelId) ?: caller.moduleId.value
+        val authorityId =
+            when (session.type) {
+                SessionType.CONFERENCE -> resolveConferenceMembershipAuthorityId(session)
+                SessionType.GROUP ->
+                    resolveMembershipAuthorityId(session)
+                        ?: resolveMembershipAuthorityIdForChannel(channelId)
+                else -> null
+            }
+        if (authorityId == null) {
+            log(
+                "WARN ${sessionTag(session)} snapshotIgnored notAuthority " +
+                    "from=${caller.moduleId.value} authority=UNBOUND " +
+                    "remoteEpoch=${snapshot.rosterEpoch} localEpoch=${session.rosterEpoch}"
+            )
+            return true
+        }
         rememberSignalPeer(caller.moduleId.value, fromPeer)
         session.remotePeersByModule[caller.moduleId.value] = fromPeer
         val localEpochBefore = session.rosterEpoch
@@ -17825,43 +18036,50 @@ class TalkbackCoordinator(
                         sessionFamilyId = session.id
                     )
                 }
-                if (groupSession != null) {
-                    touchConvergenceAnchor(groupSession)
+                if (session.type == SessionType.GROUP) {
+                    touchConvergenceAnchor(session)
                     val deferMeshCompletion = PairwiseMeshAdmissionSupport
-                        .shouldDeferMeshCompletionAfterSnapshot(groupSession, caller.moduleId)
+                        .shouldDeferMeshCompletionAfterSnapshot(session, caller.moduleId)
                     if (deferMeshCompletion) {
                         log(
-                            "${sessionTag(groupSession)} PAIRWISE_MESH_ADMISSION_DEFERRED " +
+                            "${sessionTag(session)} PAIRWISE_MESH_ADMISSION_DEFERRED " +
                                 "peer=${caller.moduleId.value} reason=SNAPSHOT_SIGNALLING_UNSATISFIED"
                         )
                     } else {
-                        completeGroupMesh(groupSession)
+                        completeGroupMesh(session)
                     }
-                    updateSessionReceivePlayback(groupSession)
-                    tryFlushPendingTransmit(groupSession)
-                    emitGroupTopologySnapshot(TopologySnapshotReason.MEMBERSHIP_CHANGED, groupSession)
-                    onGroupConvergenceBoundary(groupSession)
+                    updateSessionReceivePlayback(session)
+                    tryFlushPendingTransmit(session)
+                    emitGroupTopologySnapshot(TopologySnapshotReason.MEMBERSHIP_CHANGED, session)
+                    onGroupConvergenceBoundary(session)
+                    // Independent conferences are updated only by their own conference
+                    // snapshots. Same-host / co-channel GROUP must not rewrite meeting roster.
                 }
-                alignConferenceSessionsFromMembershipSnapshot(channelId, snapshot, members, authorityId)
                 clearMembershipResyncInFlight(channelId)
                 refreshConferenceControlReconciliationForChannel(channelId)
             }
-                    GroupMembershipSupport.MembershipSnapshotApplyResult.IGNORED_STALE -> {
+            GroupMembershipSupport.MembershipSnapshotApplyResult.IGNORED_STALE -> {
+                val staleRegression = snapshot.rosterEpoch < session.rosterEpoch
                 log(
                     "${sessionTag(session)} snapshotIgnored remoteEpoch=${snapshot.rosterEpoch} " +
-                        "localEpoch=${session.rosterEpoch} from=${caller.moduleId.value}"
+                        "localEpoch=${session.rosterEpoch} from=${caller.moduleId.value}" +
+                        if (staleRegression) " reason=EPOCH_REGRESSION" else " reason=SAME_EPOCH_DUPLICATE"
                 )
                 if (session.type == SessionType.CONFERENCE) {
-                    val snapshotIds = members.map { it.moduleId.value }.toSet()
-                    val uiIds = conferenceParticipantManager.roster(session.id)
-                        .map { it.moduleId.value }
-                        .toSet() + localModuleId.value
-                    if (snapshotIds != uiIds) {
-                        syncConferenceUiRosterFromMembership(session, members)
-                        log(
-                            "${sessionTag(session)} snapshotIgnored uiRosterHealed " +
-                                "snapshot=${snapshotIds.sorted()} uiWas=${uiIds.sorted()}"
-                        )
+                    if (!staleRegression) {
+                        // Same-epoch duplicate: rebuild UI only from locally accepted roster.
+                        val localMembers = session.groupMembers
+                        val localIds = localMembers.map { it.moduleId.value }.toSet() + localModuleId.value
+                        val uiIds = conferenceParticipantManager.roster(session.id)
+                            .map { it.moduleId.value }
+                            .toSet() + localModuleId.value
+                        if (localIds != uiIds) {
+                            syncConferenceUiRosterFromMembership(session, localMembers)
+                            log(
+                                "${sessionTag(session)} snapshotIgnored uiRosterHealedFromLocal " +
+                                    "local=${localIds.sorted()} uiWas=${uiIds.sorted()}"
+                            )
+                        }
                     }
                     logMembershipEpochTransition(
                         session = session,
@@ -17870,7 +18088,8 @@ class TalkbackCoordinator(
                         toEpoch = session.rosterEpoch,
                         authorityEpoch = snapshot.rosterEpoch,
                         authorityId = authorityId,
-                        applyResult = "IGNORED_STALE",
+                        applyResult =
+                            if (staleRegression) "IGNORED_STALE_REGRESSION" else "IGNORED_STALE_DUPLICATE",
                         path = "conference_snapshot_invite"
                     )
                 }
@@ -17885,84 +18104,6 @@ class TalkbackCoordinator(
         }
         session.touch()
         return true
-    }
-
-    /**
-     * ADR-0036 RCA-3: align conference roster epoch from membership authority snapshot only.
-     */
-    private fun alignConferenceSessionsFromMembershipSnapshot(
-        channelId: String,
-        snapshot: MembershipSnapshot,
-        members: List<EndpointAddress>,
-        authorityId: String
-    ) {
-        sessions.values
-            .filter { it.type == SessionType.CONFERENCE && it.accepted && it.channelId == channelId }
-            .forEach { conference ->
-                if (conference.rosterEpoch == snapshot.rosterEpoch &&
-                    GroupMembershipSupport.memberHashForSession(conference) ==
-                    GroupMembershipSupport.memberHash(
-                        channelId,
-                        snapshot.rosterEpoch,
-                        members.map { it.moduleId.value }
-                    )
-                ) {
-                    return@forEach
-                }
-                val localEpochBefore = conference.rosterEpoch
-                when (
-                    GroupMembershipSupport.applyMembershipSnapshot(
-                        conference,
-                        snapshot.rosterEpoch,
-                        snapshot.anchorEpoch,
-                        members,
-                        authorityId,
-                        authorityId,
-                        monotonicEpoch = true
-                    )
-                ) {
-                    GroupMembershipSupport.MembershipSnapshotApplyResult.APPLIED -> {
-                        syncConferenceUiRosterFromMembership(
-                            conference,
-                            members,
-                            clearReadmittedLeaveTombstones = true,
-                        )
-                        log(
-                            "${sessionTag(conference)} conferenceMembershipAligned rosterEpoch=" +
-                                "${snapshot.rosterEpoch} authority=$authorityId"
-                        )
-                        logMembershipEpochTransition(
-                            session = conference,
-                            channelId = channelId,
-                            fromEpoch = localEpochBefore,
-                            toEpoch = conference.rosterEpoch,
-                            authorityEpoch = snapshot.rosterEpoch,
-                            authorityId = authorityId,
-                            applyResult = "APPLIED",
-                            path = "conference_align_from_group_snapshot"
-                        )
-                        tryPublishConferenceTopologySnapshot(conference, "membership_align")
-                    }
-                    GroupMembershipSupport.MembershipSnapshotApplyResult.IGNORED_NOT_AUTHORITY -> {
-                        log(
-                            "WARN ${sessionTag(conference)} conferenceMembershipAlignRejected " +
-                                "authority=$authorityId rosterEpoch=${snapshot.rosterEpoch}"
-                        )
-                    }
-                    GroupMembershipSupport.MembershipSnapshotApplyResult.IGNORED_STALE -> {
-                        logMembershipEpochTransition(
-                            session = conference,
-                            channelId = channelId,
-                            fromEpoch = localEpochBefore,
-                            toEpoch = conference.rosterEpoch,
-                            authorityEpoch = snapshot.rosterEpoch,
-                            authorityId = authorityId,
-                            applyResult = "IGNORED_STALE",
-                            path = "conference_align_from_group_snapshot"
-                        )
-                    }
-                }
-            }
     }
 
     private fun isMembershipAuthority(session: TalkbackSession): Boolean {

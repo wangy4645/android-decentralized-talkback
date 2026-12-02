@@ -825,7 +825,9 @@ class TalkbackRuntime(
         fromPeer: com.talkback.core.signaling.PeerTarget,
         memberModuleIds: List<String>,
         rosterEpoch: Long,
-        anchorEpoch: Long = 0L
+        anchorEpoch: Long = 0L,
+        sessionMode: com.talkback.core.model.MeshSessionMode =
+            com.talkback.core.model.MeshSessionMode.GROUP,
     ): Boolean = coordinator.testInjectMembershipSnapshotInvite(
         callerModuleId,
         channelId,
@@ -833,8 +835,51 @@ class TalkbackRuntime(
         fromPeer,
         memberModuleIds,
         rosterEpoch,
-        anchorEpoch
+        anchorEpoch,
+        sessionMode,
     )
+
+    internal fun testPrepareConferenceMembershipSnapshotAuthorityDesk(
+        channelId: String,
+        groupSessionId: String,
+        conferenceSessionId: String,
+        groupAuthorityModuleId: String,
+        conferenceHostModuleId: String,
+        groupMemberModuleIds: List<String>,
+        conferenceMemberModuleIds: List<String>,
+        conferenceRosterEpoch: Long,
+        leftModuleIds: Set<String> = emptySet(),
+    ) {
+        coordinator.testPrepareConferenceMembershipSnapshotAuthorityDesk(
+            channelId,
+            groupSessionId,
+            conferenceSessionId,
+            groupAuthorityModuleId,
+            conferenceHostModuleId,
+            groupMemberModuleIds,
+            conferenceMemberModuleIds,
+            conferenceRosterEpoch,
+            leftModuleIds,
+        )
+    }
+
+    internal fun testApplyAcceptedConferenceRoster(sessionId: String, moduleIds: List<String>) =
+        coordinator.testApplyAcceptedConferenceRoster(sessionId, moduleIds)
+
+    internal fun testConferenceUiRosterModuleIds(sessionId: String): Set<String> =
+        coordinator.testConferenceUiRosterModuleIds(sessionId)
+
+    internal fun testConferenceLeaveTombstoneModuleIds(sessionId: String): Set<String> =
+        coordinator.testConferenceLeaveTombstoneModuleIds(sessionId)
+
+    internal fun testGroupSessionRosterEpoch(sessionId: String): Long =
+        coordinator.testGroupSessionRosterEpoch(sessionId)
+
+    internal fun testGroupSessionMemberModuleIds(sessionId: String): Set<String> =
+        coordinator.testGroupSessionMemberModuleIds(sessionId)
+
+    internal fun testAcceptedSessionIds(): Set<String> =
+        coordinator.testAcceptedSessionIds()
 
     internal fun testPreviewPairwiseMeshAdmissionActivation(
         sessionId: String,
