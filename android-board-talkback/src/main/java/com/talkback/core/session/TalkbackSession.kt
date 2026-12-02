@@ -48,6 +48,11 @@ class TalkbackSession(
     var rosterEpochMs: Long = System.currentTimeMillis()
     /** Monotonic membership generation; bumped only on EVICT / authority roster apply. */
     var rosterEpoch: Long = GroupMembershipSupport.INITIAL_ROSTER_EPOCH
+    /**
+     * Local in-meeting admission instance for leave-signal dedupe.
+     * Meeting UUID may be reused across rejoins; each local re-admission gets a new id.
+     */
+    var localAdmissionId: Long = 0L
     /** Reserved for Phase 3 topology rebuilds; P0 stays at 0. */
     var meshGeneration: Long = 0L
     val membershipStateByModule: MutableMap<String, GroupMemberReachability> = linkedMapOf()

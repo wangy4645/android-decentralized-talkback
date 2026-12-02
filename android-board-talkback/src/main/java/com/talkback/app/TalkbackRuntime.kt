@@ -881,6 +881,24 @@ class TalkbackRuntime(
     internal fun testAcceptedSessionIds(): Set<String> =
         coordinator.testAcceptedSessionIds()
 
+    internal fun testConferenceLocalAdmissionId(sessionId: String): Long =
+        coordinator.testConferenceLocalAdmissionId(sessionId)
+
+    internal fun testIsConferenceLeaveSignaled(sessionId: String, localAdmissionId: Long): Boolean =
+        coordinator.testIsConferenceLeaveSignaled(sessionId, localAdmissionId)
+
+    internal fun testClearConferenceLeaveSignal(sessionId: String, localAdmissionId: Long) =
+        coordinator.testClearConferenceLeaveSignal(sessionId, localAdmissionId)
+
+    internal fun testMarkConferenceLeaveSignaled(sessionId: String, localAdmissionId: Long): Boolean =
+        coordinator.testMarkConferenceLeaveSignaled(sessionId, localAdmissionId)
+
+    internal fun testBeginConferenceLocalAdmission(sessionId: String): Long =
+        coordinator.testBeginConferenceLocalAdmission(sessionId)
+
+    internal fun testRefreshConferenceControlSnapshot(sessionId: String) =
+        coordinator.testRefreshConferenceControlSnapshot(sessionId)
+
     internal fun testPreviewPairwiseMeshAdmissionActivation(
         sessionId: String,
         remoteModuleId: String

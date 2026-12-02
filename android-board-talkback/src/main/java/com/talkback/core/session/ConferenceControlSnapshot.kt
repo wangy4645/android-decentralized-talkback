@@ -21,5 +21,7 @@ data class ConferenceControlSnapshot(
     val channelId: String,
     val initiatorModuleId: String,
     val floorAuthorityModuleId: String,
-    val rosterEpoch: Long
+    val rosterEpoch: Long,
+    /** Bound to this local admission; leave dedupe must not span rejoins of the same UUID. */
+    val localAdmissionId: Long = 0L,
 )

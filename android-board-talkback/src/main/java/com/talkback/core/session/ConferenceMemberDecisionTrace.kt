@@ -58,6 +58,41 @@ object ConferenceMemberDecisionTrace {
         )
     }
 
+    /** Requested leave on this local admission; does not imply a datagram was submitted. */
+    fun groupLeaveRequested(
+        sessionId: String,
+        fromModule: String,
+        caller: String,
+        reason: String,
+        targetCount: Int,
+        localAdmissionId: Long,
+        rosterEpoch: Long,
+    ) {
+        TalkbackLog.i(
+            "GROUP_LEAVE_REQUESTED session=$sessionId from=$fromModule caller=$caller " +
+                "reason=$reason targets=$targetCount localAdmissionId=$localAdmissionId " +
+                "rosterEpoch=$rosterEpoch"
+        )
+    }
+
+    /** Actual outbound leave submit completed for this local admission. */
+    fun groupLeaveCommitted(
+        sessionId: String,
+        fromModule: String,
+        caller: String,
+        reason: String,
+        targetCount: Int,
+        localAdmissionId: Long,
+        rosterEpoch: Long,
+        path: String,
+    ) {
+        TalkbackLog.i(
+            "GROUP_LEAVE_COMMITTED session=$sessionId from=$fromModule caller=$caller " +
+                "reason=$reason targets=$targetCount localAdmissionId=$localAdmissionId " +
+                "rosterEpoch=$rosterEpoch path=$path"
+        )
+    }
+
     fun groupLeaveReceived(
         sessionId: String,
         fromModule: String,

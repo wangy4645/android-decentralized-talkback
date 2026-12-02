@@ -190,6 +190,13 @@ android {
                     "com/talkback/core/discovery/FixedDiscoveryService.kt",
                     "com/talkback/core/signaling/InMemorySignalingHub.kt",
                 ),
+            "conferenceLeaveSignalAdmissionDeskOnly" to
+                listOf(
+                    "com/talkback/app/ConferenceLeaveSignalAdmissionDeskTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "authorityDigestPlaneDeskOnly" to
                 listOf(
                     "com/talkback/core/model/AuthorityDigestFreshnessTest.kt",
