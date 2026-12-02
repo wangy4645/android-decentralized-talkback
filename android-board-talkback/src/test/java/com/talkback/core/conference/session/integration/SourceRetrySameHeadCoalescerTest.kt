@@ -13,6 +13,7 @@ class SourceRetrySameHeadCoalescerTest {
         mediaKeyEpoch = 4L,
         membershipVersion = 3L,
         headDigestHex = "aaa",
+        mediaMaterialReady = true,
     )
     private val headB = headA.copy(membershipVersion = 4L, mediaKeyEpoch = 5L, headDigestHex = "bbb")
 
@@ -73,5 +74,16 @@ class SourceRetrySameHeadCoalescerTest {
         coalescer.complete(headA, SourceOriginBuildOutcome.ORIGIN_SOURCE_GAP, grantFollowUp = true)
         coalescer.clearSession("s1")
         assertFalse(coalescer.shouldCoalesce(headA))
+    }
+
+    @Test
+    fun mediaMaterialReadyTransitionDoesNotCoalesceWithPriorGap() {
+        val headNoMaterial = headA.copy(mediaMaterialReady = false)
+        val headMaterial = headA.copy(mediaMaterialReady = true)
+        assertFalse(coalescer.shouldCoalesce(headNoMaterial))
+        coalescer.begin(headNoMaterial)
+        coalescer.complete(headNoMaterial, SourceOriginBuildOutcome.ORIGIN_SOURCE_GAP, grantFollowUp = true)
+        assertTrue(coalescer.shouldCoalesce(headNoMaterial))
+        assertFalse(coalescer.shouldCoalesce(headMaterial))
     }
 }

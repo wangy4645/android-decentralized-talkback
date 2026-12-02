@@ -69,6 +69,28 @@ class Profile01SourceIncarnationOnMediaKeyEpochTest {
     }
 
     @Test
+    fun clearSession_preservesHighWater_rejoinNeverRegressesGeneration() {
+        val authority = Profile01LocalConferenceSourceIdentityAuthority()
+
+        authority.commitLocalSource(sessionId, moduleId, mediaKeyEpoch = 1L)
+        val atEpoch2 = authority.commitLocalSource(sessionId, moduleId, mediaKeyEpoch = 2L)
+        assertEquals(2L, atEpoch2.sourceGeneration)
+
+        // Simulate peer leave: active commitment cleared, same session UUID retained.
+        authority.clearSession(sessionId)
+        assertEquals(null, authority.currentCommitment(sessionId, moduleId))
+
+        val rejoinSameEpoch = authority.commitLocalSource(sessionId, moduleId, mediaKeyEpoch = 2L)
+        assertEquals(3L, rejoinSameEpoch.sourceGeneration)
+        assertNotEquals(atEpoch2.ssrc, rejoinSameEpoch.ssrc)
+        assertFalse(atEpoch2.sourceInstanceId.contentEquals(rejoinSameEpoch.sourceInstanceId))
+
+        authority.clearSession(sessionId)
+        val secondRejoin = authority.commitLocalSource(sessionId, moduleId, mediaKeyEpoch = 2L)
+        assertEquals(4L, secondRejoin.sourceGeneration)
+    }
+
+    @Test
     fun distinctIncarnations_doNotReuseSsrc() {
         val authority = Profile01LocalConferenceSourceIdentityAuthority()
 

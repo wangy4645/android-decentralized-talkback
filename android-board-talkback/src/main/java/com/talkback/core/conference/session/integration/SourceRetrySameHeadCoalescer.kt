@@ -19,6 +19,8 @@ class SourceRetrySameHeadCoalescer {
         val mediaKeyEpoch: Long,
         val membershipVersion: Long,
         val headDigestHex: String,
+        /** false→true at the same membership head must not coalesce with a settled gap. */
+        val mediaMaterialReady: Boolean,
     )
 
     private data class State(
@@ -95,6 +97,7 @@ class SourceRetrySameHeadCoalescer {
             sessionId: String,
             localModuleId: String,
             generation: Profile01MembershipGeneration?,
+            mediaMaterialReady: Boolean = false,
         ): HeadKey {
             if (generation == null) {
                 return HeadKey(
@@ -103,6 +106,7 @@ class SourceRetrySameHeadCoalescer {
                     mediaKeyEpoch = SourceOriginEligibilityObligationStore.UNKNOWN_MEDIA_KEY_EPOCH,
                     membershipVersion = SourceOriginEligibilityObligationStore.UNKNOWN_MEMBERSHIP_VERSION,
                     headDigestHex = NO_CONVERGENCE_DIGEST,
+                    mediaMaterialReady = mediaMaterialReady,
                 )
             }
             return HeadKey(
@@ -111,6 +115,7 @@ class SourceRetrySameHeadCoalescer {
                 mediaKeyEpoch = generation.mediaKeyEpoch,
                 membershipVersion = generation.membershipVersion,
                 headDigestHex = generation.generationFactDigest.toHexLower(),
+                mediaMaterialReady = mediaMaterialReady,
             )
         }
     }

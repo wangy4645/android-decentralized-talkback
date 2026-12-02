@@ -217,6 +217,8 @@ android {
                     "com/talkback/core/conference/session/integration/MeetingProfile01SourceOriginEligibilityContinuationTest.kt",
                     "com/talkback/core/conference/session/integration/MeetingProfile01SourceOriginBridgeTest.kt",
                     "com/talkback/core/conference/session/integration/MeetingProfile01SourceGenerationAuthorityTest.kt",
+                    "com/talkback/core/conference/session/integration/Profile01SourceIncarnationOnMediaKeyEpochTest.kt",
+                    "com/talkback/core/conference/session/integration/MeetingProfile01PendingSourceAwaitingMembershipDeskTest.kt",
                 ),
             "sourceFact9ObligationDeskOnly" to
                 listOf(

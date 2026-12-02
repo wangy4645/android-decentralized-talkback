@@ -25,6 +25,8 @@ class Profile01LocalConferenceSourceIdentityAuthority {
 
     private data class SessionModuleState(
         var current: Commitment? = null,
+        /** Monotonic peak across leave/rejoin on the same session; survives [clearSession]. */
+        var highWaterGeneration: Long = 0L,
     )
 
     private val bySessionModule = ConcurrentHashMap<String, SessionModuleState>()
@@ -72,15 +74,21 @@ class Profile01LocalConferenceSourceIdentityAuthority {
             ) {
                 return copyCommitment(existing)
             }
+            val nextGeneration =
+                maxOf(
+                    existing?.sourceGeneration ?: 0L,
+                    state.highWaterGeneration,
+                ) + 1L
             val committed =
                 Commitment(
                     ssrc = resolvedSsrc,
                     sourceInstanceId = resolvedInstanceId,
                     mediaGroupDescriptorDigest = descriptorDigest,
-                    sourceGeneration = (existing?.sourceGeneration ?: 0L) + 1L,
+                    sourceGeneration = nextGeneration,
                     mediaKeyEpoch = maxOf(mediaKeyEpoch, existing?.mediaKeyEpoch ?: mediaKeyEpoch),
                 )
             state.current = committed
+            state.highWaterGeneration = maxOf(state.highWaterGeneration, nextGeneration)
             return copyCommitment(committed)
         }
     }
@@ -96,8 +104,18 @@ class Profile01LocalConferenceSourceIdentityAuthority {
         error("unable to allocate a unique SSRC")
     }
 
+    /**
+     * Drops the active local commitment for [sessionId] but retains incarnation high-water so
+     * rejoin on the same meeting UUID never publishes a regressed [Commitment.sourceGeneration].
+     */
     fun clearSession(sessionId: String) {
-        bySessionModule.keys.removeIf { it.startsWith("$sessionId|") }
+        val prefix = "$sessionId|"
+        for ((moduleKey, state) in bySessionModule) {
+            if (!moduleKey.startsWith(prefix)) continue
+            synchronized(state) {
+                state.current = null
+            }
+        }
     }
 
     private fun key(sessionId: String, moduleId: String): String = "$sessionId|$moduleId"

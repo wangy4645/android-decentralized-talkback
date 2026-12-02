@@ -64,6 +64,8 @@ class MeetingProfile01FactWireIngress(
         ConcurrentHashMap<String, MutableList<ByteArray>>()
     private val pendingMembershipAwaitingCreationDigests =
         ConcurrentHashMap<String, MutableSet<String>>()
+    private val pendingSourceAwaitingMembershipHead =
+        ConcurrentHashMap<String, MutableList<PendingSourceDeclaration>>()
 
     companion object {
         private const val MAX_MEMBERSHIP_HEAD_FAST_RECOVERY_ATTEMPTS = 40
@@ -71,8 +73,12 @@ class MeetingProfile01FactWireIngress(
         private const val MAX_PENDING_MEMBERSHIP_AWAITING_CREATION = 16
         private const val MAX_PENDING_MEDIA_KEY_AWAITING_HEAD = 8
         private const val PENDING_MEDIA_KEY_TTL_MS = 60_000L
+        private const val MAX_PENDING_SOURCE_AWAITING_HEAD = 16
+        private const val PENDING_SOURCE_TTL_MS = 60_000L
         private val MEMBERSHIP_AWAIT_CREATION_REASONS =
             setOf("CREATION_NOT_CONVERGED", "PREDECESSOR_NOT_CURRENT_HEAD")
+        private val RECOVERABLE_SOURCE_RETAIN_REASONS =
+            setOf("MEMBERSHIP_NOT_CONVERGED", "STALE_MEMBER_CONTEXT")
     }
 
     private data class PendingMediaKeyPackage(
@@ -81,6 +87,23 @@ class MeetingProfile01FactWireIngress(
         val conferenceIdHex: String,
         val retainedAtMs: Long,
     )
+
+    private data class PendingSourceDeclaration(
+        val signedBytes: ByteArray,
+        val factDigestHex: String,
+        val peerModuleId: String,
+        val mediaKeyEpoch: Long,
+        val membershipVersion: Long,
+        val retainedAtMs: Long,
+    )
+
+    private enum class RetainPendingSourceOutcome {
+        RETAINED,
+        DEDUPED,
+        REJECTED_BOUNDS,
+        EXPIRED,
+        NOT_RECOVERABLE,
+    }
 
     fun observeSignedFactIdentity(signal: SignalEnvelope): String {
         val observed = readObserveIdentity(signal)
@@ -243,6 +266,7 @@ class MeetingProfile01FactWireIngress(
         mediaKeyPendingRetryFollowUp.remove(sessionId)
         pendingMembershipAwaitingCreation.remove(sessionId)
         pendingMembershipAwaitingCreationDigests.remove(sessionId)
+        pendingSourceAwaitingMembershipHead.remove(sessionId)
         incompleteApplyContinuation.discardForSession(sessionId, IncompleteDiscardReason.SESSION_UNREGISTERED)
         val conferenceIdHex = sessionIndex.conferenceIdForSession(sessionId)
         if (conferenceIdHex != null) {
@@ -920,28 +944,286 @@ class MeetingProfile01FactWireIngress(
         signedBytes: ByteArray,
         signal: SignalEnvelope,
         sessionBinding: MeetingProfile01ConferenceSessionIndex.Binding,
+    ): WireIngressOutcome =
+        ingestSourceDeclarationBytes(
+            sessionId = signal.sessionId,
+            signedBytes = signedBytes,
+            sessionBinding = sessionBinding,
+            peerModuleId = signal.from.moduleId.value,
+            allowRetainPending = true,
+        )
+
+    private fun ingestSourceDeclarationBytes(
+        sessionId: String,
+        signedBytes: ByteArray,
+        sessionBinding: MeetingProfile01ConferenceSessionIndex.Binding,
+        peerModuleId: String,
+        allowRetainPending: Boolean,
     ): WireIngressOutcome {
         val result = ingress.ingestSourceDeclarationSignedFact(signedBytes)
         if (result.decode is Profile01SignedFactDecodeResult.Rejected) {
             observability.record(
                 WireIngressOutcome.REJECTED_DECODE,
-                signal.sessionId,
+                sessionId,
                 Profile01WireConstants.FACT_TYPE_SOURCE_DECLARATION,
                 (result.decode as Profile01SignedFactDecodeResult.Rejected).reason,
             )
             return WireIngressOutcome.REJECTED_DECODE
         }
+        val validation = result.ingress?.validation
+        val publishOutcome = result.ingress?.publishOutcome
+        val published =
+            publishOutcome == ControlFactPublishOutcome.ACCEPTED ||
+                publishOutcome == ControlFactPublishOutcome.IDEMPOTENT
+        if (!published && allowRetainPending) {
+            val retainReason = recoverableSourceRetainReason(validation)
+            if (retainReason != null) {
+                val conferenceIdHex = sessionIndex.conferenceIdForSession(sessionId)
+                when (
+                    retainPendingSourceAwaitingMembership(
+                        sessionId = sessionId,
+                        conferenceIdHex = conferenceIdHex,
+                        peerModuleId = peerModuleId,
+                        signedBytes = signedBytes,
+                        retainReason = retainReason,
+                    )
+                ) {
+                    RetainPendingSourceOutcome.RETAINED,
+                    RetainPendingSourceOutcome.DEDUPED,
+                    -> {
+                        observability.record(
+                            WireIngressOutcome.INCOMPLETE_PENDING,
+                            sessionId,
+                            Profile01WireConstants.FACT_TYPE_SOURCE_DECLARATION,
+                            retainReason,
+                        )
+                        return WireIngressOutcome.INCOMPLETE_PENDING
+                    }
+                    RetainPendingSourceOutcome.REJECTED_BOUNDS ->
+                        observability.record(
+                            WireIngressOutcome.REJECTED_PUBLISH,
+                            sessionId,
+                            Profile01WireConstants.FACT_TYPE_SOURCE_DECLARATION,
+                            "PENDING_SOURCE_BOUNDS",
+                        )
+                    RetainPendingSourceOutcome.EXPIRED ->
+                        observability.record(
+                            WireIngressOutcome.REJECTED_PUBLISH,
+                            sessionId,
+                            Profile01WireConstants.FACT_TYPE_SOURCE_DECLARATION,
+                            "PENDING_SOURCE_TTL",
+                        )
+                    RetainPendingSourceOutcome.NOT_RECOVERABLE -> Unit
+                }
+            }
+        }
         val moduleId =
-            (result.ingress?.validation as? com.talkback.core.conference.session.profile01.Profile01ValidationResult.ReadyMember)
+            (validation as? com.talkback.core.conference.session.profile01.Profile01ValidationResult.ReadyMember)
                 ?.declaration
                 ?.moduleId
         return recordPublishAndReplay(
-            signal.sessionId,
+            sessionId,
             Profile01WireConstants.FACT_TYPE_SOURCE_DECLARATION,
-            result.ingress?.publishOutcome,
+            publishOutcome,
             sessionBinding,
             moduleId = moduleId,
         )
+    }
+
+    private fun recoverableSourceRetainReason(
+        validation: com.talkback.core.conference.session.profile01.Profile01ValidationResult?,
+    ): String? =
+        when (validation) {
+            is com.talkback.core.conference.session.profile01.Profile01ValidationResult.Invalid ->
+                validation.reason.takeIf { it in RECOVERABLE_SOURCE_RETAIN_REASONS }
+            is com.talkback.core.conference.session.profile01.Profile01ValidationResult.NotPublished ->
+                validation.reason.takeIf { it in RECOVERABLE_SOURCE_RETAIN_REASONS }
+            else -> null
+        }
+
+    private fun retainPendingSourceAwaitingMembership(
+        sessionId: String,
+        conferenceIdHex: String?,
+        peerModuleId: String,
+        signedBytes: ByteArray,
+        retainReason: String,
+    ): RetainPendingSourceOutcome {
+        if (retainReason !in RECOVERABLE_SOURCE_RETAIN_REASONS) {
+            return RetainPendingSourceOutcome.NOT_RECOVERABLE
+        }
+        if (
+            conferenceIdHex != null &&
+            !shouldRetainSourcePendingAtCurrentHead(
+                conferenceIdHex = conferenceIdHex,
+                signedBytes = signedBytes,
+                retainReason = retainReason,
+            )
+        ) {
+            return RetainPendingSourceOutcome.NOT_RECOVERABLE
+        }
+        val routing =
+            Profile01WireCborDecoder.readRoutingIdentity(signedBytes)
+                ?: return RetainPendingSourceOutcome.NOT_RECOVERABLE
+        val observed =
+            Profile01WireCborDecoder.readObserveIdentity(signedBytes)
+                ?: return RetainPendingSourceOutcome.NOT_RECOVERABLE
+        val mediaKeyEpoch = observed.mediaKeyEpoch ?: return RetainPendingSourceOutcome.NOT_RECOVERABLE
+        val membershipVersion = observed.membershipVersion ?: return RetainPendingSourceOutcome.NOT_RECOVERABLE
+        val now = clock()
+        val list =
+            pendingSourceAwaitingMembershipHead.getOrPut(sessionId) {
+                mutableListOf()
+            }
+        synchronized(list) {
+            list.removeAll { now - it.retainedAtMs > PENDING_SOURCE_TTL_MS }
+            if (list.any { it.factDigestHex == routing.factDigestHex }) {
+                return RetainPendingSourceOutcome.DEDUPED
+            }
+            if (list.size >= MAX_PENDING_SOURCE_AWAITING_HEAD) {
+                return RetainPendingSourceOutcome.REJECTED_BOUNDS
+            }
+            list.add(
+                PendingSourceDeclaration(
+                    signedBytes = signedBytes,
+                    factDigestHex = routing.factDigestHex,
+                    peerModuleId = peerModuleId,
+                    mediaKeyEpoch = mediaKeyEpoch,
+                    membershipVersion = membershipVersion,
+                    retainedAtMs = now,
+                ),
+            )
+        }
+        return RetainPendingSourceOutcome.RETAINED
+    }
+
+    private fun shouldRetainSourcePendingAtCurrentHead(
+        conferenceIdHex: String,
+        signedBytes: ByteArray,
+        retainReason: String,
+    ): Boolean {
+        if (retainReason == "MEMBERSHIP_NOT_CONVERGED") {
+            return ingress.currentMembershipGeneration(conferenceIdHex) == null
+        }
+        val head = ingress.currentMembershipGeneration(conferenceIdHex) ?: return true
+        val observed =
+            Profile01WireCborDecoder.readObserveIdentity(signedBytes)
+                ?: return false
+        val wireMembershipVersion = observed.membershipVersion ?: return false
+        val wireMediaKeyEpoch = observed.mediaKeyEpoch ?: return false
+        return isWireMembershipHeadStrictlyAhead(
+            wireConferenceEpoch = observed.conferenceEpoch,
+            wireMembershipVersion = wireMembershipVersion,
+            wireMediaKeyEpoch = wireMediaKeyEpoch,
+            head = head,
+        )
+    }
+
+    private fun isWireMembershipHeadStrictlyAhead(
+        wireConferenceEpoch: Long?,
+        wireMembershipVersion: Long,
+        wireMediaKeyEpoch: Long,
+        head: Profile01MembershipGeneration,
+    ): Boolean {
+        val conferenceEpoch = wireConferenceEpoch ?: return true
+        if (conferenceEpoch < head.conferenceEpoch) return false
+        if (conferenceEpoch > head.conferenceEpoch) return true
+        if (wireMembershipVersion > head.membershipVersion) return true
+        if (wireMembershipVersion < head.membershipVersion) return false
+        return wireMediaKeyEpoch > head.mediaKeyEpoch
+    }
+
+    private fun purgeStalePendingSourceBehindHead(
+        sessionId: String,
+        conferenceIdHex: String,
+        head: Profile01MembershipGeneration?,
+    ) {
+        if (head == null) return
+        val list = pendingSourceAwaitingMembershipHead[sessionId] ?: return
+        synchronized(list) {
+            list.removeAll { pending ->
+                isWireMembershipHeadStrictlyBehind(
+                    wireConferenceEpoch = null,
+                    wireMembershipVersion = pending.membershipVersion,
+                    wireMediaKeyEpoch = pending.mediaKeyEpoch,
+                    head = head,
+                )
+            }
+        }
+    }
+
+    private fun isWireMembershipHeadStrictlyBehind(
+        wireConferenceEpoch: Long?,
+        wireMembershipVersion: Long,
+        wireMediaKeyEpoch: Long,
+        head: Profile01MembershipGeneration,
+    ): Boolean {
+        val conferenceEpoch = wireConferenceEpoch ?: head.conferenceEpoch
+        if (conferenceEpoch < head.conferenceEpoch) return true
+        if (conferenceEpoch > head.conferenceEpoch) return false
+        if (wireMembershipVersion < head.membershipVersion) return true
+        if (wireMembershipVersion > head.membershipVersion) return false
+        return wireMediaKeyEpoch < head.mediaKeyEpoch
+    }
+
+    private fun retryPendingSourceAfterMembership(sessionId: String) {
+        val list = pendingSourceAwaitingMembershipHead[sessionId] ?: return
+        val sessionBinding = sessionIndex.bindingForSession(sessionId) ?: return
+        val conferenceIdHex = sessionIndex.conferenceIdForSession(sessionId) ?: return
+        val head = ingress.currentMembershipGeneration(conferenceIdHex)
+        purgeStalePendingSourceBehindHead(sessionId, conferenceIdHex, head)
+        val toReplay: List<PendingSourceDeclaration>
+        synchronized(list) {
+            val now = clock()
+            list.removeAll { now - it.retainedAtMs > PENDING_SOURCE_TTL_MS }
+            val matched =
+                list.filter { item ->
+                    head != null &&
+                        head.mediaKeyEpoch == item.mediaKeyEpoch &&
+                        head.membershipVersion == item.membershipVersion
+                }
+            val matchedDigests = matched.map { it.factDigestHex }.toSet()
+            list.removeAll { it.factDigestHex in matchedDigests }
+            toReplay = matched
+        }
+        if (toReplay.isEmpty()) {
+            synchronized(list) {
+                if (list.isEmpty()) {
+                    pendingSourceAwaitingMembershipHead.remove(sessionId)
+                }
+            }
+            return
+        }
+        for (item in toReplay) {
+            try {
+                ingestSourceDeclarationBytes(
+                    sessionId = sessionId,
+                    signedBytes = item.signedBytes,
+                    sessionBinding = sessionBinding,
+                    peerModuleId = item.peerModuleId,
+                    allowRetainPending = false,
+                )
+            } catch (t: Throwable) {
+                observability.recordFailed(
+                    sessionId,
+                    Profile01WireConstants.FACT_TYPE_SOURCE_DECLARATION,
+                    t,
+                )
+            }
+        }
+        synchronized(list) {
+            if (list.isEmpty()) {
+                pendingSourceAwaitingMembershipHead.remove(sessionId)
+            }
+        }
+    }
+
+    internal fun pendingSourceCountForTest(sessionId: String): Int {
+        val list = pendingSourceAwaitingMembershipHead[sessionId] ?: return 0
+        return synchronized(list) { list.size }
+    }
+
+    internal fun retryPendingSourceAfterMembershipForTest(sessionId: String) {
+        retryPendingSourceAfterMembership(sessionId)
     }
 
     private fun isMissingMediaSupplement(
@@ -995,6 +1277,7 @@ class MeetingProfile01FactWireIngress(
             sessionBinding = sessionIndex.bindingForSession(sessionId),
         )
         peerMembershipWiringReplay?.replayAfterMediaKeyAppliedIfMembershipReady(sessionId)
+        retryPendingSourceAfterMembership(sessionId)
     }
 
     private fun maybeMaterializeSessionAtMembershipHead(
@@ -1061,6 +1344,7 @@ class MeetingProfile01FactWireIngress(
         val wiringEpoch = ConferenceSessionMediaBridge.currentMediaKeyEpoch(sessionId) ?: return
         if (wiringEpoch != generation.mediaKeyEpoch) return
         drainRetainedAfterSessionBind(sessionId, PRE_BIND_DRAIN_SOURCE_FACT_TYPES)
+        retryPendingSourceAfterMembership(sessionId)
     }
 
     private fun reapplyDetachedIncompleteCreation(
@@ -1175,6 +1459,7 @@ class MeetingProfile01FactWireIngress(
         } else {
             finalizeMembershipReplay(sessionId, sessionBinding, initialOutcome, notifyDeferredNoSupplement = false)
         }
+        retryPendingSourceAfterMembership(sessionId)
     }
 
     private fun scheduleMembershipHeadFastRecovery(
@@ -1208,6 +1493,7 @@ class MeetingProfile01FactWireIngress(
             outcome != PeerMembershipWiringReplayOutcome.DEFERRED_NO_SUPPLEMENT -> {
                 membershipHeadFastRecoveryInFlight.remove(sessionId)
                 finalizeMembershipReplay(sessionId, sessionBinding, outcome, notifyDeferredNoSupplement = false)
+                retryPendingSourceAfterMembership(sessionId)
             }
             attempt >= MAX_MEMBERSHIP_HEAD_FAST_RECOVERY_ATTEMPTS -> {
                 membershipHeadFastRecoveryInFlight.remove(sessionId)
@@ -1217,6 +1503,7 @@ class MeetingProfile01FactWireIngress(
                     outcome,
                     notifyDeferredNoSupplement = true,
                 )
+                retryPendingSourceAfterMembership(sessionId)
             }
             else ->
                 scheduleDelayed(MEMBERSHIP_HEAD_FAST_RECOVERY_DELAY_MS) {

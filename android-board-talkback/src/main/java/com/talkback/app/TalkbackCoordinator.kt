@@ -7449,13 +7449,32 @@ class TalkbackCoordinator(
         val session = sessions[digest.conferenceId]?.takeIf {
             it.type == SessionType.CONFERENCE && it.accepted
         } ?: return
-        val topology = conferenceTopologyAuthority.currentSnapshot(session.id) ?: return
+        var topology = conferenceTopologyAuthority.currentSnapshot(session.id) ?: return
         if (topology.topologyMode != ConferenceTopologyMode.ANCHOR ||
             topology.anchorId != digest.anchorModuleId ||
             topology.anchorEpoch != digest.anchorEpoch ||
-            topology.meshGeneration != digest.meshGeneration ||
             payload.moduleId != digest.anchorModuleId
-        ) return
+        ) {
+            return
+        }
+        if (digest.meshGeneration < topology.meshGeneration) {
+            return
+        }
+        if (digest.meshGeneration > topology.meshGeneration) {
+            when (
+                val catchUp = conferenceTopologyAuthority.publishMeshGenerationCatchUp(
+                    session.id,
+                    digest.meshGeneration,
+                )
+            ) {
+                is ConferenceTopologyAuthority.PublishResult.Published -> {
+                    syncSessionMeshGenerationFromAuthority(session)
+                    topology = catchUp.snapshot
+                }
+                ConferenceTopologyAuthority.PublishResult.Unchanged -> Unit
+                else -> return
+            }
+        }
         for (factDigest in digest.facts) {
             if (factDigest.spokeModuleId !in topology.members) continue
             val edge = runCatching { MediaEdge(digest.anchorModuleId, factDigest.spokeModuleId) }.getOrNull() ?: continue
@@ -17118,11 +17137,12 @@ class TalkbackCoordinator(
             return
         }
         val authority = profile01LocalConferenceSourceIdentityAuthority ?: return
+        val mediaKeyEpoch = bridge.currentAuthoritativeMediaKeyEpoch(session.id) ?: return
         val commitment =
             authority.commitLocalSource(
                 sessionId = session.id,
                 moduleId = localModuleId.value,
-                mediaKeyEpoch = bridge.currentAuthoritativeMediaKeyEpoch(session.id) ?: 0L,
+                mediaKeyEpoch = mediaKeyEpoch,
             )
         val outcome =
             bridge.onLocalConferenceSourceCommitted(

@@ -52,6 +52,26 @@ class ConferenceTopologyAuthority(
             MediaEdgeAdmissionResult.NoOp -> PublishResult.Unchanged
         }
 
+    /**
+     * Non-authority peer catch-up: anchor HELLO star facts carry a meshGeneration that may
+     * advance without a local roster-edge admission transaction (host already published).
+     */
+    fun publishMeshGenerationCatchUp(conferenceId: String, anchorMeshGeneration: Long): PublishResult {
+        val current = snapshotsByConferenceId[conferenceId]
+            ?: return PublishResult.Rejected("no current snapshot for mesh generation catch-up")
+        if (anchorMeshGeneration <= current.meshGeneration) {
+            return PublishResult.Unchanged
+        }
+        if (current.topologyMode != ConferenceTopologyMode.ANCHOR) {
+            return PublishResult.Rejected("mesh generation catch-up requires ANCHOR mode")
+        }
+        val candidate = current.copy(meshGeneration = anchorMeshGeneration)
+        return installFromMediaEdgeAdmission(
+            candidate,
+            MediaEdgeAdmissionCause.ROSTER_EDGE_CHANGE,
+        )
+    }
+
     /** M5/M6: roster-driven edge set under fixed anchor. */
     fun publishRosterEdgeChange(conferenceId: String, newMembers: List<String>): PublishResult {
         val current = snapshotsByConferenceId[conferenceId]

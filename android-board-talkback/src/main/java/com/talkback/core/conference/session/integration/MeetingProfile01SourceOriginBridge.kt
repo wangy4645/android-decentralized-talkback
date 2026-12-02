@@ -146,9 +146,7 @@ class MeetingProfile01SourceOriginBridge(
 
         val conferenceIdHex = sessionIndex.conferenceIdForSession(sessionId)
 
-        val generation = conferenceIdHex?.let { membershipConvergence.current(it) }
-
-        val headKey = SourceRetrySameHeadCoalescer.headKey(sessionId, localModuleId, generation)
+        val headKey = sameHeadCoalesceKey(sessionId, localModuleId)
 
         if (sameHeadRetryCoalescer.shouldCoalesce(headKey)) {
 
@@ -202,7 +200,7 @@ class MeetingProfile01SourceOriginBridge(
 
             val latestGeneration = latestConferenceId?.let { membershipConvergence.current(it) }
 
-            activeKey = SourceRetrySameHeadCoalescer.headKey(sessionId, localModuleId, latestGeneration)
+            activeKey = sameHeadCoalesceKey(sessionId, localModuleId)
 
         }
 
@@ -210,11 +208,9 @@ class MeetingProfile01SourceOriginBridge(
 
     fun shouldSkipEquivalentSourceRetry(sessionId: String, localModuleId: String): Boolean {
 
-        val conferenceIdHex = sessionIndex.conferenceIdForSession(sessionId) ?: return false
+        if (sessionIndex.conferenceIdForSession(sessionId) == null) return false
 
-        val generation = membershipConvergence.current(conferenceIdHex)
-
-        val headKey = SourceRetrySameHeadCoalescer.headKey(sessionId, localModuleId, generation)
+        val headKey = sameHeadCoalesceKey(sessionId, localModuleId)
 
         if (!sameHeadRetryCoalescer.shouldCoalesce(headKey)) {
 
@@ -1043,6 +1039,24 @@ class MeetingProfile01SourceOriginBridge(
     }
 
 
+
+    private fun sameHeadCoalesceKey(
+        sessionId: String,
+        localModuleId: String,
+    ): SourceRetrySameHeadCoalescer.HeadKey {
+        val conferenceIdHex = sessionIndex.conferenceIdForSession(sessionId)
+        val generation = conferenceIdHex?.let { membershipConvergence.current(it) }
+        val mediaMaterialReady =
+            conferenceIdHex != null &&
+                generation != null &&
+                isMediaMaterialReady(sessionId, conferenceIdHex, generation.mediaKeyEpoch)
+        return SourceRetrySameHeadCoalescer.headKey(
+            sessionId = sessionId,
+            localModuleId = localModuleId,
+            generation = generation,
+            mediaMaterialReady = mediaMaterialReady,
+        )
+    }
 
     private fun isMediaMaterialReady(
 
