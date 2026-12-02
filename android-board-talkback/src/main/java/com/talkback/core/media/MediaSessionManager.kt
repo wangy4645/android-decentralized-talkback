@@ -243,6 +243,12 @@ class MediaSessionManager(
         entries.values.forEach { it.engine.abortPendingNegotiation() }
     }
 
+    /** Abort only the listed peer engines; leave others (e.g. a newer admission) untouched. */
+    fun abortPendingNegotiation(moduleIds: Collection<String>) {
+        if (moduleIds.isEmpty()) return
+        moduleIds.forEach { id -> entries[id]?.engine?.abortPendingNegotiation() }
+    }
+
     fun onIceStateChanged(moduleId: String, iceState: String) {
         val entry = entries[moduleId] ?: run {
             if (IceConnectivity.isClosed(iceState)) {

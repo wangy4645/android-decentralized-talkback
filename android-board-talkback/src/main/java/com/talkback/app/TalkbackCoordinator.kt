@@ -1613,7 +1613,70 @@ class TalkbackCoordinator(
      * Meeting UUID may be reused; each local re-admission gets a fresh [TalkbackSession.localAdmissionId].
      */
     private val conferenceLeaveSignaled = ConcurrentHashMap.newKeySet<String>()
+    /** Per-admission leave send state shared by hangup/leave fast paths and delayed cleanup. */
+    private val conferenceLeaveAttempts = ConcurrentHashMap<String, ConferenceLeaveAttempt>()
     private val nextConferenceLocalAdmissionId = java.util.concurrent.atomic.AtomicLong(1L)
+
+    private enum class ConferenceLeaveTargetSendState {
+        OPEN,
+        IN_FLIGHT,
+        COMMITTED,
+        FAILED,
+    }
+
+    private class ConferenceLeaveAttempt(
+        val sessionId: String,
+        val localAdmissionId: Long,
+        @Volatile var snapshot: ConferenceControlSnapshot,
+    ) {
+        private val targetStates = ConcurrentHashMap<String, ConferenceLeaveTargetSendState>()
+
+        init {
+            ensurePeersFrom(snapshot)
+        }
+
+        fun ensurePeersFrom(source: ConferenceControlSnapshot) {
+            snapshot = source
+            source.peers.forEach { peer ->
+                targetStates.putIfAbsent(
+                    peer.remote.moduleId.value,
+                    ConferenceLeaveTargetSendState.OPEN,
+                )
+            }
+        }
+
+        fun tryBeginSend(moduleId: String): Boolean =
+            targetStates.replace(
+                moduleId,
+                ConferenceLeaveTargetSendState.OPEN,
+                ConferenceLeaveTargetSendState.IN_FLIGHT,
+            ) ||
+                targetStates.replace(
+                    moduleId,
+                    ConferenceLeaveTargetSendState.FAILED,
+                    ConferenceLeaveTargetSendState.IN_FLIGHT,
+                )
+
+        fun markCommitted(moduleId: String) {
+            targetStates[moduleId] = ConferenceLeaveTargetSendState.COMMITTED
+        }
+
+        fun markFailed(moduleId: String) {
+            targetStates.replace(
+                moduleId,
+                ConferenceLeaveTargetSendState.IN_FLIGHT,
+                ConferenceLeaveTargetSendState.FAILED,
+            )
+        }
+
+        fun committedCount(): Int =
+            targetStates.values.count { it == ConferenceLeaveTargetSendState.COMMITTED }
+
+        fun failedPeers(): List<ConferenceControlPeer> =
+            snapshot.peers.filter {
+                targetStates[it.remote.moduleId.value] == ConferenceLeaveTargetSendState.FAILED
+            }
+    }
     private val peerMediaExecutors = PeerMediaExecutors()
 
     init {
@@ -6186,15 +6249,21 @@ class TalkbackCoordinator(
     }
 
     fun hangup(sessionId: String) {
-        dispatchConferenceControlLeave(sessionId, "LOCAL_HANGUP", "hangup")
+        val snapshot = conferenceControlSnapshots[sessionId]
+        if (snapshot != null && snapshot.localAdmissionId > 0L) {
+            val expectedAdmissionId = snapshot.localAdmissionId
+            dispatchConferenceControlLeaveFromSnapshot(snapshot, "LOCAL_HANGUP", "hangup")
+            runOnCoordinatorSync {
+                hangupInternal(
+                    sessionId,
+                    expectedAdmissionId = expectedAdmissionId,
+                    skipOutboundHangup = true,
+                )
+            }
+            return
+        }
         runOnCoordinatorSync {
-            val admissionId = sessions[sessionId]?.localAdmissionId
-                ?: conferenceControlSnapshots[sessionId]?.localAdmissionId
-                ?: 0L
-            hangupInternal(
-                sessionId,
-                skipOutboundHangup = isConferenceLeaveSignaled(sessionId, admissionId)
-            )
+            hangupInternal(sessionId)
         }
     }
 
@@ -6204,11 +6273,20 @@ class TalkbackCoordinator(
         reason: String = "UNSPECIFIED",
         caller: String = "UNKNOWN"
     ) {
-        // Keep leave claim + cleanup on one coordinator turn so admission-scoped dedupe
-        // cannot race a concurrent rejoin/refresh of the same meeting UUID.
-        runOnCoordinatorSync {
-            dispatchConferenceControlLeave(sessionId, reason, caller)
-            leaveConferenceInternal(sessionId, reason, caller)
+        // Fast path: immutable published snapshot only — never refresh/guess live session by UUID.
+        val snapshot = conferenceControlSnapshots[sessionId]
+        if (snapshot == null || snapshot.localAdmissionId <= 0L) {
+            log(
+                "CONTROL_LEAVE_SIGNAL_DISPATCHED session=$sessionId snapshot=missing " +
+                    "reason=$reason caller=$caller"
+            )
+            return
+        }
+        val expectedAdmissionId = snapshot.localAdmissionId
+        dispatchConferenceControlLeaveFromSnapshot(snapshot, reason, caller)
+        // Cleanup is admission-gated and must not block the call thread behind coordinator work.
+        runOnCoordinator {
+            leaveConferenceCleanup(sessionId, expectedAdmissionId, reason, caller)
         }
     }
 
@@ -6226,20 +6304,19 @@ class TalkbackCoordinator(
 
     private fun clearConferenceLeaveSignal(sessionId: String, localAdmissionId: Long) {
         if (localAdmissionId <= 0L) return
-        conferenceLeaveSignaled.remove(conferenceLeaveSignalKey(sessionId, localAdmissionId))
+        val key = conferenceLeaveSignalKey(sessionId, localAdmissionId)
+        conferenceLeaveSignaled.remove(key)
+        conferenceLeaveAttempts.remove(key)
     }
 
     /**
      * Start a new local leave-dedupe generation for this meeting UUID.
-     * Clears only the previous admission's mark for the same session id.
+     * Does not clear a prior admission's leave mark — that mark is released only after
+     * that admission's send+cleanup finishes (or a mismatched delayed cleanup exits).
      */
     private fun beginConferenceLocalAdmission(session: TalkbackSession) {
         if (session.type != SessionType.CONFERENCE) return
-        val previous = session.localAdmissionId
         session.localAdmissionId = nextConferenceLocalAdmissionId.getAndIncrement()
-        if (previous > 0L) {
-            clearConferenceLeaveSignal(session.id, previous)
-        }
     }
 
     private fun ensureConferenceLocalAdmission(session: TalkbackSession) {
@@ -6249,23 +6326,51 @@ class TalkbackCoordinator(
         }
     }
 
-    private fun dispatchConferenceControlLeave(sessionId: String, reason: String, caller: String) {
-        mediaRegistry.abortPendingNegotiation()
-        // Fast path may run off the coordinator thread; refresh admission id from the live session.
-        sessions[sessionId]?.takeIf { it.type == SessionType.CONFERENCE }?.let { live ->
-            ensureConferenceLocalAdmission(live)
-            refreshConferenceControlSnapshot(live)
+    private fun getOrCreateLeaveAttempt(snapshot: ConferenceControlSnapshot): ConferenceLeaveAttempt {
+        val key = conferenceLeaveSignalKey(snapshot.sessionId, snapshot.localAdmissionId)
+        val attempt = conferenceLeaveAttempts.computeIfAbsent(key) {
+            ConferenceLeaveAttempt(snapshot.sessionId, snapshot.localAdmissionId, snapshot)
         }
-        val snapshot = conferenceControlSnapshots[sessionId]
-        if (snapshot == null) {
+        attempt.ensurePeersFrom(snapshot)
+        return attempt
+    }
+
+    private fun abortPendingNegotiationForLeave(snapshot: ConferenceControlSnapshot) {
+        val live = sessions[snapshot.sessionId]
+        if (live == null || live.type != SessionType.CONFERENCE) {
             log(
-                "CONTROL_LEAVE_SIGNAL_DISPATCHED session=$sessionId snapshot=missing " +
-                    "reason=$reason caller=$caller"
+                "LEAVE_ABORT_SKIPPED session=${snapshot.sessionId} " +
+                    "localAdmissionId=${snapshot.localAdmissionId} reason=no_matching_session"
             )
             return
         }
+        if (live.localAdmissionId != snapshot.localAdmissionId) {
+            log(
+                "LEAVE_ABORT_SKIPPED session=${snapshot.sessionId} " +
+                    "expectedAdmissionId=${snapshot.localAdmissionId} " +
+                    "liveAdmissionId=${live.localAdmissionId} reason=admission_mismatch"
+            )
+            return
+        }
+        val peerIds = snapshot.peers.map { it.remote.moduleId.value }
+        mediaRegistry.abortPendingNegotiation(peerIds)
+    }
+
+    private fun dispatchConferenceControlLeaveFromSnapshot(
+        snapshot: ConferenceControlSnapshot,
+        reason: String,
+        caller: String,
+    ) {
+        if (snapshot.localAdmissionId <= 0L) {
+            log(
+                "CONTROL_LEAVE_SIGNAL_DISPATCHED session=${snapshot.sessionId} snapshot=missing " +
+                    "reason=$reason caller=$caller detail=admission_unset"
+            )
+            return
+        }
+        abortPendingNegotiationForLeave(snapshot)
         ConferenceMemberDecisionTrace.localLeaveRequest(
-            sessionId = sessionId,
+            sessionId = snapshot.sessionId,
             participant = snapshot.local.moduleId.value,
             caller = caller,
             reason = reason,
@@ -6276,8 +6381,10 @@ class TalkbackCoordinator(
             isHost = snapshot.isHost
         )
         val admissionId = snapshot.localAdmissionId
+        val newlyClaimed = claimConferenceLeaveSignal(snapshot.sessionId, admissionId)
+        val attempt = getOrCreateLeaveAttempt(snapshot)
         ConferenceMemberDecisionTrace.groupLeaveRequested(
-            sessionId = sessionId,
+            sessionId = snapshot.sessionId,
             fromModule = snapshot.local.moduleId.value,
             caller = caller,
             reason = reason,
@@ -6286,79 +6393,112 @@ class TalkbackCoordinator(
             rosterEpoch = snapshot.rosterEpoch,
         )
         log(
-            "GROUP_LEAVE_REQUESTED session=$sessionId from=${snapshot.local.moduleId.value} " +
+            "GROUP_LEAVE_REQUESTED session=${snapshot.sessionId} from=${snapshot.local.moduleId.value} " +
                 "caller=$caller reason=$reason targets=${snapshot.peers.size} " +
                 "localAdmissionId=$admissionId rosterEpoch=${snapshot.rosterEpoch}"
         )
-        if (!claimConferenceLeaveSignal(sessionId, admissionId)) {
+        if (!newlyClaimed) {
             log(
-                "CONTROL_LEAVE_SIGNAL_SKIPPED session=$sessionId host=${snapshot.isHost} " +
+                "CONTROL_LEAVE_SIGNAL_SKIPPED session=${snapshot.sessionId} host=${snapshot.isHost} " +
                     "reason=$reason caller=$caller localAdmissionId=$admissionId " +
                     "detail=already_signaled_this_admission"
             )
-            return
-        }
-        if (snapshot.isHost) {
-            snapshot.peers.forEach { peer ->
-                sendSignal(
-                    peer.target,
-                    buildSignedEnvelope(
-                        SignalType.HANGUP,
-                        snapshot.local,
-                        peer.remote,
-                        snapshot.sessionId,
-                        "LOCAL_HANGUP"
-                    )
-                )
+            // Only retry targets that previously failed handoff; do not reopen virgin OPEN
+            // (e.g. test pre-mark or a concurrent in-flight send).
+            if (attempt.failedPeers().isEmpty()) {
+                return
             }
-            log(
-                "CONTROL_LEAVE_SIGNAL_DISPATCHED session=$sessionId host=true " +
-                    "reason=$reason caller=$caller peers=${snapshot.peers.size} " +
-                    "localAdmissionId=$admissionId"
-            )
-            return
         }
-        val leavePayload = GroupSessionPayload(
-            sdp = "",
-            channelId = snapshot.channelId,
-            members = snapshot.remainingMemberKeys,
-            initiatorModuleId = snapshot.initiatorModuleId,
-            floorAuthorityModuleId = snapshot.floorAuthorityModuleId,
-            sessionMode = MeshSessionMode.CONFERENCE,
-            rosterEpoch = snapshot.rosterEpoch
-        ).encode()
+        sendLeaveTargetsFromAttempt(attempt, reason, caller, path = "control_leave_fast")
+    }
+
+    private fun sendLeaveTargetsFromAttempt(
+        attempt: ConferenceLeaveAttempt,
+        reason: String,
+        caller: String,
+        path: String,
+    ): Int {
+        val snapshot = attempt.snapshot
+        val leavePayload = if (snapshot.isHost) {
+            null
+        } else {
+            GroupSessionPayload(
+                sdp = "",
+                channelId = snapshot.channelId,
+                members = snapshot.remainingMemberKeys,
+                initiatorModuleId = snapshot.initiatorModuleId,
+                floorAuthorityModuleId = snapshot.floorAuthorityModuleId,
+                sessionMode = MeshSessionMode.CONFERENCE,
+                rosterEpoch = snapshot.rosterEpoch
+            ).encode()
+        }
+        var success = 0
+        var failed = 0
         snapshot.peers.forEach { peer ->
-            sendSignal(
-                peer.target,
+            val moduleId = peer.remote.moduleId.value
+            if (!attempt.tryBeginSend(moduleId)) return@forEach
+            val envelope = if (snapshot.isHost) {
+                buildSignedEnvelope(
+                    SignalType.HANGUP,
+                    snapshot.local,
+                    peer.remote,
+                    snapshot.sessionId,
+                    "LOCAL_HANGUP"
+                )
+            } else {
                 buildSignedEnvelope(
                     SignalType.GROUP_LEAVE,
                     snapshot.local,
                     peer.remote,
                     snapshot.sessionId,
-                    leavePayload
+                    leavePayload ?: ""
                 )
+            }
+            if (sendSignalHandoff(peer.target, envelope)) {
+                attempt.markCommitted(moduleId)
+                success++
+            } else {
+                attempt.markFailed(moduleId)
+                failed++
+            }
+        }
+        if (!snapshot.isHost && success > 0) {
+            ConferenceMemberDecisionTrace.groupLeaveCommitted(
+                sessionId = snapshot.sessionId,
+                fromModule = snapshot.local.moduleId.value,
+                caller = caller,
+                reason = reason,
+                targetCount = success,
+                localAdmissionId = snapshot.localAdmissionId,
+                rosterEpoch = snapshot.rosterEpoch,
+                path = path,
+            )
+            log(
+                "GROUP_LEAVE_COMMITTED session=${snapshot.sessionId} from=${snapshot.local.moduleId.value} " +
+                    "caller=$caller reason=$reason targets=$success failed=$failed " +
+                    "localAdmissionId=${snapshot.localAdmissionId} rosterEpoch=${snapshot.rosterEpoch} " +
+                    "path=$path"
             )
         }
-        ConferenceMemberDecisionTrace.groupLeaveCommitted(
-            sessionId = sessionId,
-            fromModule = snapshot.local.moduleId.value,
-            caller = caller,
-            reason = reason,
-            targetCount = snapshot.peers.size,
-            localAdmissionId = admissionId,
-            rosterEpoch = snapshot.rosterEpoch,
-            path = "control_leave_fast",
-        )
         log(
-            "GROUP_LEAVE_COMMITTED session=$sessionId from=${snapshot.local.moduleId.value} " +
-                "caller=$caller reason=$reason targets=${snapshot.peers.size} " +
-                "localAdmissionId=$admissionId rosterEpoch=${snapshot.rosterEpoch} " +
-                "path=control_leave_fast"
-        )
-        log(
-            "CONTROL_LEAVE_SIGNAL_DISPATCHED session=$sessionId host=false " +
+            "CONTROL_LEAVE_SIGNAL_DISPATCHED session=${snapshot.sessionId} host=${snapshot.isHost} " +
                 "reason=$reason caller=$caller peers=${snapshot.peers.size} " +
-                "localAdmissionId=$admissionId"
+                "committed=$success failed=$failed localAdmissionId=${snapshot.localAdmissionId}"
+        )
+        return success
+    }
+
+    private fun compensateFailedLeaveTargets(
+        attempt: ConferenceLeaveAttempt,
+        reason: String,
+        caller: String,
+    ) {
+        if (attempt.failedPeers().isEmpty()) return
+        sendLeaveTargetsFromAttempt(
+            attempt,
+            reason = reason,
+            caller = caller,
+            path = "leave_cleanup_compensate",
         )
     }
 
@@ -9775,6 +9915,50 @@ class TalkbackCoordinator(
         val session = sessions[sessionId] ?: return@runOnCoordinatorSync
         refreshConferenceControlSnapshot(session)
     }
+
+    /** Blocks the single coordinator thread until [release] is counted down. */
+    internal fun testBlockCoordinator(
+        entered: java.util.concurrent.CountDownLatch,
+        release: java.util.concurrent.CountDownLatch,
+        waitTimeoutSec: Long = 60L,
+    ) = runOnCoordinatorSync {
+        entered.countDown()
+        if (!release.await(waitTimeoutSec, TimeUnit.SECONDS)) {
+            log("TEST_COORDINATOR_BLOCK_TIMEOUT")
+        }
+    }
+
+    /** Fast-path leave dispatch only; cleanup must be driven separately. */
+    internal fun testDispatchConferenceLeaveFastPathOnly(
+        sessionId: String,
+        reason: String = "TEST_LEAVE",
+        caller: String = "desk",
+    ) {
+        val snapshot = conferenceControlSnapshots[sessionId] ?: return
+        dispatchConferenceControlLeaveFromSnapshot(snapshot, reason, caller)
+    }
+
+    internal fun testHangupCleanupExpected(sessionId: String, expectedAdmissionId: Long) =
+        runOnCoordinatorSync {
+            hangupInternal(
+                sessionId,
+                expectedAdmissionId = expectedAdmissionId,
+                skipOutboundHangup = true,
+            )
+        }
+
+    internal fun testLeaveCleanupExpected(
+        sessionId: String,
+        expectedAdmissionId: Long,
+        reason: String = "TEST_LEAVE",
+        caller: String = "desk",
+    ) = runOnCoordinatorSync {
+        leaveConferenceCleanup(sessionId, expectedAdmissionId, reason, caller)
+    }
+
+    /** Lock-free observation so desk gates can assert while the coordinator is blocked. */
+    internal fun testHasConferenceSession(sessionId: String): Boolean =
+        sessions[sessionId]?.type == SessionType.CONFERENCE
 
     internal fun testApplyAcceptedConferenceRoster(sessionId: String, moduleIds: List<String>) =
         runOnCoordinatorSync {
@@ -15452,32 +15636,43 @@ class TalkbackCoordinator(
         )
     }
 
-    private fun leaveConferenceInternal(sessionId: String, reason: String, caller: String) {
-        val active = sessions[sessionId] ?: return
-        val admissionId = active.localAdmissionId
-        val (conferenceState, recoverySummary, pendingActions) = membershipDecisionForensics(active)
-        val isHost = active.initiatorModuleId == localModuleId
-        if (!isConferenceLeaveSignaled(sessionId, admissionId)) {
-            ConferenceMemberDecisionTrace.localLeaveRequest(
-                sessionId = sessionId,
-                participant = localModuleId.value,
-                caller = caller,
-                reason = reason,
-                conferenceState = conferenceState,
-                recoverySummary = recoverySummary,
-                pendingActions = pendingActions,
-                rosterEpoch = active.rosterEpoch,
-                isHost = isHost
-            )
+    /**
+     * Coordinator-thread cleanup for a prior leave fast-path.
+     * Tears down only when [expectedAdmissionId] still matches the live session.
+     */
+    private fun leaveConferenceCleanup(
+        sessionId: String,
+        expectedAdmissionId: Long,
+        reason: String,
+        caller: String,
+    ) {
+        val active = sessions[sessionId]
+        if (active == null) {
+            clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
+            return
         }
+        if (active.type != SessionType.CONFERENCE ||
+            active.localAdmissionId != expectedAdmissionId
+        ) {
+            log(
+                "LEAVE_CLEANUP_SKIPPED session=$sessionId expectedAdmissionId=$expectedAdmissionId " +
+                    "liveAdmissionId=${active.localAdmissionId} reason=admission_mismatch caller=$caller"
+            )
+            clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
+            return
+        }
+        val attempt = conferenceLeaveAttempts[conferenceLeaveSignalKey(sessionId, expectedAdmissionId)]
+        val isHost = active.initiatorModuleId == localModuleId
         if (isHost) {
             log("[${active.traceId}] Conference host leaving, ending for all")
             hangupInternal(
                 sessionId,
-                skipOutboundHangup = isConferenceLeaveSignaled(sessionId, admissionId)
+                expectedAdmissionId = expectedAdmissionId,
+                skipOutboundHangup = true,
             )
             return
         }
+        val (conferenceState, recoverySummary, pendingActions) = membershipDecisionForensics(active)
         ConferenceAuditTimelineLog.sessionTerminated(
             sessionId = sessionId,
             channelId = active.channelId,
@@ -15485,81 +15680,44 @@ class TalkbackCoordinator(
             reason = reason,
             writer = caller
         )
-        val session = removeConferenceSessionAudited(sessionId, caller) ?: return
+        if (attempt != null) {
+            compensateFailedLeaveTargets(attempt, reason = reason, caller = caller)
+            val committed = attempt.committedCount()
+            if (committed > 0) {
+                ConferenceMemberDecisionTrace.groupLeaveSent(
+                    sessionId = sessionId,
+                    fromModule = active.local.moduleId.value,
+                    caller = caller,
+                    reason = reason,
+                    targetCount = committed,
+                    conferenceState = conferenceState,
+                    recoverySummary = recoverySummary,
+                    pendingActions = pendingActions,
+                    rosterEpoch = active.rosterEpoch
+                )
+            }
+        }
+        val session = removeConferenceSessionAudited(sessionId, caller) ?: run {
+            clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
+            return
+        }
         pendingIceBySession.remove(sessionId)
         pendingGroupJoinsBySession.remove(sessionId)
         rememberRejoinableConference(session)
         session.remote?.moduleId?.value?.let { reDialByRemoteModule.remove(it) }
         session.remotePeersByModule.keys.forEach { reDialByRemoteModule.remove(it) }
-        val remainingMemberKeys = session.groupMembers
-            .filter { it.moduleId != session.local.moduleId }
-            .map { it.key }
-        val leavePayload = GroupSessionPayload(
-            sdp = "",
-            channelId = session.channelId ?: "",
-            members = remainingMemberKeys,
-            initiatorModuleId = session.initiatorModuleId?.value ?: session.local.moduleId.value,
-            floorAuthorityModuleId = session.floorAuthorityModuleId?.value ?: session.local.moduleId.value,
-            sessionMode = MeshSessionMode.CONFERENCE
-        ).encode()
-        val targets = targetsForSession(session)
-        ConferenceMemberDecisionTrace.groupLeaveRequested(
-            sessionId = session.id,
-            fromModule = session.local.moduleId.value,
-            caller = caller,
-            reason = reason,
-            targetCount = targets.size,
-            localAdmissionId = admissionId,
-            rosterEpoch = session.rosterEpoch,
-        )
-        if (claimConferenceLeaveSignal(sessionId, admissionId)) {
-            targets.forEach { (peer, remote) ->
-                sendSignal(
-                    peer,
-                    buildSignedEnvelope(
-                        SignalType.GROUP_LEAVE,
-                        session.local,
-                        remote,
-                        session.id,
-                        leavePayload
-                    )
-                )
-            }
-            ConferenceMemberDecisionTrace.groupLeaveCommitted(
-                sessionId = session.id,
-                fromModule = session.local.moduleId.value,
-                caller = caller,
-                reason = reason,
-                targetCount = targets.size,
-                localAdmissionId = admissionId,
-                rosterEpoch = session.rosterEpoch,
-                path = "leave_conference_internal",
-            )
-            log(
-                "GROUP_LEAVE_COMMITTED session=${session.id} from=${session.local.moduleId.value} " +
-                    "caller=$caller reason=$reason targets=${targets.size} " +
-                    "localAdmissionId=$admissionId rosterEpoch=${session.rosterEpoch} " +
-                    "path=leave_conference_internal"
-            )
-            // Keep legacy grep token only when a datagram was actually submitted.
-            ConferenceMemberDecisionTrace.groupLeaveSent(
-                sessionId = session.id,
-                fromModule = session.local.moduleId.value,
-                caller = caller,
-                reason = reason,
-                targetCount = targets.size,
-                conferenceState = conferenceState,
-                recoverySummary = recoverySummary,
-                pendingActions = pendingActions,
-                rosterEpoch = session.rosterEpoch
-            )
+        conferenceControlSnapshots.compute(sessionId) { _, cur ->
+            if (cur != null && cur.localAdmissionId == expectedAdmissionId) null else cur
         }
-        conferenceControlSnapshots.remove(sessionId)
+        clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
         session.channelId?.let { ch ->
             releaseChannelModeIfIdle(ch)
         }
         releaseSessionMedia(session)
         session.ptt.onEvent(PttEvent.RemoteHangup)
+        val remainingMemberKeys = session.groupMembers
+            .filter { it.moduleId != session.local.moduleId }
+            .map { it.key }
         log("[${session.traceId}] Left conference locally notified=${remainingMemberKeys.size}")
     }
 
@@ -16054,7 +16212,33 @@ class TalkbackCoordinator(
         resumeConferenceAudioAfterPeerLeft(session)
     }
 
-    private fun hangupInternal(sessionId: String, skipOutboundHangup: Boolean = false) {
+    private fun hangupInternal(
+        sessionId: String,
+        expectedAdmissionId: Long? = null,
+        skipOutboundHangup: Boolean = false,
+    ) {
+        if (expectedAdmissionId != null) {
+            val live = sessions[sessionId]
+            if (live == null) {
+                log(
+                    "HANGUP_CLEANUP_SKIPPED session=$sessionId expectedAdmissionId=$expectedAdmissionId " +
+                        "reason=session_gone"
+                )
+                clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
+                return
+            }
+            if (live.type == SessionType.CONFERENCE &&
+                live.localAdmissionId > 0L &&
+                live.localAdmissionId != expectedAdmissionId
+            ) {
+                log(
+                    "HANGUP_CLEANUP_SKIPPED session=$sessionId expectedAdmissionId=$expectedAdmissionId " +
+                        "liveAdmissionId=${live.localAdmissionId} reason=admission_mismatch"
+                )
+                clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
+                return
+            }
+        }
         cancelConferenceHostIceHangup(sessionId)
         cancelAllParticipantPrunes(sessionId)
         acquireReleaseWatchdog.onFloorLost(sessionId)
@@ -16070,7 +16254,22 @@ class TalkbackCoordinator(
                 )
             }
         }
-        val session = removeConferenceSessionAudited(sessionId, "hangupInternal") ?: return
+        val attempt = expectedAdmissionId?.let {
+            conferenceLeaveAttempts[conferenceLeaveSignalKey(sessionId, it)]
+        }
+        if (skipOutboundHangup && attempt != null) {
+            compensateFailedLeaveTargets(
+                attempt,
+                reason = "LOCAL_HANGUP",
+                caller = "hangupInternal",
+            )
+        }
+        val session = removeConferenceSessionAudited(sessionId, "hangupInternal") ?: run {
+            if (expectedAdmissionId != null) {
+                clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
+            }
+            return
+        }
         if (session.type == SessionType.GROUP) {
             session.channelId?.let { frozenBootstrapPrimaryByChannel.remove(it) }
         }
@@ -16130,9 +16329,16 @@ class TalkbackCoordinator(
                 )
             }
         }
-        conferenceControlSnapshots.remove(sessionId)
-        // Clear only this admission's leave mark — never a newer rejoin of the same UUID.
-        clearConferenceLeaveSignal(sessionId, session.localAdmissionId)
+        if (expectedAdmissionId != null) {
+            conferenceControlSnapshots.compute(sessionId) { _, cur ->
+                if (cur != null && cur.localAdmissionId == expectedAdmissionId) null else cur
+            }
+            clearConferenceLeaveSignal(sessionId, expectedAdmissionId)
+        } else {
+            conferenceControlSnapshots.remove(sessionId)
+            // Clear only this admission's leave mark — never a newer rejoin of the same UUID.
+            clearConferenceLeaveSignal(sessionId, session.localAdmissionId)
+        }
         clearPendingConferenceInvite(sessionId = session.id, channelId = session.channelId)
         session.channelId?.let { ch ->
             groupMeshReconciler.clearChannel(ch)

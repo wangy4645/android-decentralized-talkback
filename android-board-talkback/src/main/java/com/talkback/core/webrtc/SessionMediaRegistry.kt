@@ -97,6 +97,13 @@ class SessionMediaRegistry(
         unicastEngines.values.forEach { it.abortPendingNegotiation() }
     }
 
+    /** Peer-scoped abort used by leave fast-path so a newer admission is not killed. */
+    fun abortPendingNegotiation(moduleIds: Collection<String>) {
+        if (moduleIds.isEmpty()) return
+        sessionManager.abortPendingNegotiation(moduleIds)
+        moduleIds.forEach { id -> unicastEngines[id]?.abortPendingNegotiation() }
+    }
+
     fun conferenceEngine(remoteModuleId: String): WebRtcAudioEngine =
         sessionManager.create(remoteModuleId, MediaBearerScope.CONFERENCE)
 

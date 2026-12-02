@@ -14,14 +14,17 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Leave-signal dedupe is scoped to a local admission instance, not the reusable meeting UUID.
  *
- * Covers:
- * 1) Same meeting UUID: leave → rejoin → leave again; each leave commits outbound GROUP_LEAVE.
- * 2) Same admission double-click: only one commit.
- * 3) Delayed cleanup of an old admission mark must not clear or send for the live admission.
+ * Four gates:
+ * 1) Blocked coordinator: host receives leave before local cleanup finishes.
+ * 2) Delayed old hangup cleanup must not tear down a newer admission of the same UUID.
+ * 3) COMMITTED target count equals successful handoffs (zero / partial).
+ * 4) leave → rejoin (incl. recovery) → leave again; each leave commits and old keys release.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [28])
@@ -57,6 +60,147 @@ class ConferenceLeaveSignalAdmissionDeskTest {
     }
 
     @Test
+    fun blockedCoordinator_hostReceivesLeaveBeforeLocalCleanup() {
+        val channelId = "CONF-LEAVE-GATE-BLOCK"
+        val sessionId = establishJoinedThreeParty(channelId)
+
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        Thread {
+            nodeM03.runtime.testBlockCoordinator(entered, release)
+        }.start()
+        assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+        val hostMark = synchronized(nodeM02.logs) { nodeM02.logs.size }
+        val leaveReturned = CountDownLatch(1)
+        Thread {
+            nodeM03.runtime.leaveConference(sessionId, reason = "USER_LEAVE_MEETING", caller = "desk")
+            leaveReturned.countDown()
+        }.start()
+        assertTrue(
+            "fast path must return without waiting on blocked coordinator",
+            leaveReturned.await(3, TimeUnit.SECONDS),
+        )
+        assertTrue(
+            "host must receive leave while leaver coordinator is still blocked",
+            nodeM02.waitForLogSince(hostMark, timeoutMs = 5_000L) {
+                it.contains("Conference membership mutation remote=M03") ||
+                    it.contains("Conference peer left: M03")
+            },
+        )
+        assertTrue(
+            "cleanup must not have torn down local session yet",
+            nodeM03.runtime.testHasConferenceSession(sessionId),
+        )
+
+        release.countDown()
+        assertTrue(
+            waitUntil(5_000L) { !nodeM03.runtime.testHasConferenceSession(sessionId) },
+        )
+    }
+
+    @Test
+    fun delayedHangupCleanup_doesNotTearDownNewAdmission() {
+        val channelId = "CONF-LEAVE-GATE-DELAY"
+        val sessionId = "same-uuid-hangup-cleanup"
+        nodeM03.runtime.testPrepareConferenceMembershipSnapshotAuthorityDesk(
+            channelId = channelId,
+            groupSessionId = "grp:$channelId",
+            conferenceSessionId = sessionId,
+            groupAuthorityModuleId = "M01",
+            conferenceHostModuleId = "M02",
+            groupMemberModuleIds = listOf("M01", "M02", "M03"),
+            conferenceMemberModuleIds = listOf("M01", "M02", "M03"),
+            conferenceRosterEpoch = 3L,
+        )
+        nodeM03.runtime.testRefreshConferenceControlSnapshot(sessionId)
+        val oldAdmission = nodeM03.runtime.testConferenceLocalAdmissionId(sessionId)
+        assertTrue(oldAdmission > 0L)
+
+        nodeM03.runtime.testDispatchConferenceLeaveFastPathOnly(
+            sessionId,
+            reason = "LOCAL_HANGUP",
+            caller = "desk",
+        )
+        assertTrue(nodeM03.runtime.testIsConferenceLeaveSignaled(sessionId, oldAdmission))
+
+        val newAdmission = nodeM03.runtime.testBeginConferenceLocalAdmission(sessionId)
+        assertTrue(newAdmission > 0L)
+        assertTrue(newAdmission != oldAdmission)
+        assertTrue(nodeM03.runtime.testHasConferenceSession(sessionId))
+
+        nodeM03.runtime.testHangupCleanupExpected(sessionId, expectedAdmissionId = oldAdmission)
+
+        assertTrue(
+            "new admission must survive delayed old hangup cleanup",
+            nodeM03.runtime.testHasConferenceSession(sessionId),
+        )
+        assertEquals(newAdmission, nodeM03.runtime.testConferenceLocalAdmissionId(sessionId))
+        assertFalse(nodeM03.runtime.testIsConferenceLeaveSignaled(sessionId, oldAdmission))
+        assertFalse(nodeM03.runtime.testIsConferenceLeaveSignaled(sessionId, newAdmission))
+    }
+
+    @Test
+    fun partialHandoffFailure_committedCountMatchesSuccess() {
+        val channelId = "CONF-LEAVE-GATE-PARTIAL"
+        val sessionId = establishJoinedThreeParty(channelId)
+        val admission = nodeM03.runtime.testConferenceLocalAdmissionId(sessionId)
+
+        nodeM03.runtime.testBlockPeerControlSignaling("M01", blocked = true)
+        val mark = synchronized(nodeM03.logs) { nodeM03.logs.size }
+        val hostMark = synchronized(nodeM02.logs) { nodeM02.logs.size }
+
+        nodeM03.runtime.leaveConference(sessionId, reason = "USER_LEAVE_MEETING", caller = "desk")
+
+        assertTrue(
+            nodeM03.hasLogSince(mark) {
+                it.contains("GROUP_LEAVE_COMMITTED") &&
+                    it.contains("localAdmissionId=$admission") &&
+                    it.contains("targets=1") &&
+                    it.contains("failed=1")
+            },
+        )
+        assertEquals(
+            1,
+            nodeM03.countLogSince(mark) {
+                it.contains("GROUP_LEAVE_COMMITTED") && it.contains(sessionId)
+            },
+        )
+        assertTrue(
+            nodeM02.waitForLogSince(hostMark, timeoutMs = 5_000L) {
+                it.contains("Conference membership mutation remote=M03") ||
+                    it.contains("Conference peer left: M03")
+            },
+        )
+    }
+
+    @Test
+    fun zeroHandoffSuccess_doesNotEmitCommitted() {
+        val channelId = "CONF-LEAVE-GATE-ZERO"
+        val sessionId = establishJoinedThreeParty(channelId)
+        val admission = nodeM03.runtime.testConferenceLocalAdmissionId(sessionId)
+
+        nodeM03.runtime.testBlockPeerControlSignaling("M01", blocked = true)
+        nodeM03.runtime.testBlockPeerControlSignaling("M02", blocked = true)
+        val mark = synchronized(nodeM03.logs) { nodeM03.logs.size }
+
+        nodeM03.runtime.leaveConference(sessionId, reason = "USER_LEAVE_MEETING", caller = "desk")
+
+        assertFalse(
+            nodeM03.hasLogSince(mark) {
+                it.contains("GROUP_LEAVE_COMMITTED") && it.contains("localAdmissionId=$admission")
+            },
+        )
+        assertTrue(
+            nodeM03.hasLogSince(mark) {
+                it.contains("CONTROL_LEAVE_SIGNAL_DISPATCHED") &&
+                    it.contains("committed=0") &&
+                    it.contains("failed=2")
+            },
+        )
+    }
+
+    @Test
     fun sameMeetingUuid_leaveRejoinLeave_commitsGroupLeaveTwice() {
         val channelId = "CONF-LEAVE-ADM-1"
         val sessionId = establishJoinedThreeParty(channelId)
@@ -89,6 +233,12 @@ class ConferenceLeaveSignalAdmissionDeskTest {
         assertFalse(
             nodeM02.runtime.sessionSnapshots().first { it.sessionId == sessionId }
                 .memberKeys.any { it.startsWith("M03") },
+        )
+        assertTrue(
+            waitUntil(5_000L) {
+                !nodeM03.runtime.testHasConferenceSession(sessionId) &&
+                    !nodeM03.runtime.testIsConferenceLeaveSignaled(sessionId, firstAdmission)
+            },
         )
 
         nodeM03.runtime.setAutoAcceptConferenceInvites(true)
@@ -136,6 +286,11 @@ class ConferenceLeaveSignalAdmissionDeskTest {
         assertFalse(
             nodeM02.runtime.sessionSnapshots().first { it.sessionId == sessionId }
                 .memberKeys.any { it.startsWith("M03") },
+        )
+        assertTrue(
+            waitUntil(5_000L) {
+                !nodeM03.runtime.testIsConferenceLeaveSignaled(sessionId, secondAdmission)
+            },
         )
     }
 
@@ -255,6 +410,15 @@ class ConferenceLeaveSignalAdmissionDeskTest {
         Thread.sleep(400L)
         nodeM03.runtime.testRefreshConferenceControlSnapshot(sessionId)
         return sessionId
+    }
+
+    private fun waitUntil(timeoutMs: Long, predicate: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return true
+            Thread.sleep(50L)
+        }
+        return predicate()
     }
 
     private fun TestTalkbackNode.hasLogSince(mark: Int, predicate: (String) -> Boolean): Boolean =

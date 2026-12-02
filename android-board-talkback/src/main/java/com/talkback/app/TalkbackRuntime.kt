@@ -899,6 +899,38 @@ class TalkbackRuntime(
     internal fun testRefreshConferenceControlSnapshot(sessionId: String) =
         coordinator.testRefreshConferenceControlSnapshot(sessionId)
 
+    internal fun testBlockCoordinator(
+        entered: java.util.concurrent.CountDownLatch,
+        release: java.util.concurrent.CountDownLatch,
+        waitTimeoutSec: Long = 60L,
+    ) {
+        coordinator.testBlockCoordinator(entered, release, waitTimeoutSec)
+    }
+
+    internal fun testDispatchConferenceLeaveFastPathOnly(
+        sessionId: String,
+        reason: String = "TEST_LEAVE",
+        caller: String = "desk",
+    ) {
+        coordinator.testDispatchConferenceLeaveFastPathOnly(sessionId, reason, caller)
+    }
+
+    internal fun testHangupCleanupExpected(sessionId: String, expectedAdmissionId: Long) {
+        coordinator.testHangupCleanupExpected(sessionId, expectedAdmissionId)
+    }
+
+    internal fun testLeaveCleanupExpected(
+        sessionId: String,
+        expectedAdmissionId: Long,
+        reason: String = "TEST_LEAVE",
+        caller: String = "desk",
+    ) {
+        coordinator.testLeaveCleanupExpected(sessionId, expectedAdmissionId, reason, caller)
+    }
+
+    internal fun testHasConferenceSession(sessionId: String): Boolean =
+        coordinator.testHasConferenceSession(sessionId)
+
     internal fun testPreviewPairwiseMeshAdmissionActivation(
         sessionId: String,
         remoteModuleId: String
