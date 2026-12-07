@@ -19,9 +19,9 @@ object CapturePcmAbDiagnostic {
             CapturePcmLevelDiagnostic.enabled = value
             runCatching { org.webrtc.TalkbackApmPcmDiagnostic.setEnabled(value) }
             if (value) {
-                PostApmPcmDispatcher.enableObserveApmOutTap()
+                runCatching { PostApmPcmDispatcher.enableObserveApmOutTap() }
             } else {
-                PostApmPcmDispatcher.disableObserveApmOutTap()
+                runCatching { PostApmPcmDispatcher.disableObserveApmOutTap() }
             }
             PreHwEffectPcmObservation.stop()
         }

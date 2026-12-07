@@ -199,7 +199,7 @@ class Profile01ShadowMulticastTransmitSeam(
             numberOfChannels = numberOfChannels,
             numberOfFrames = numberOfFrames,
         )
-        if (D2SendChainRuntime.captureChainObserveEnabled && !D2SendChainRuntime.postApmMuxEnabled) {
+        if (D2SendChainRuntime.txPathTelemetryEnabled && !D2SendChainRuntime.postApmMuxEnabled) {
             if (D2ConferenceMicFrameSource.isCanonicalChunk(bitsPerSample, sampleRate, numberOfChannels, numberOfFrames)) {
                 D2TxPathTelemetry.record(sessionId, D2TxPathTelemetry.Event.PRE_APM_FORWARD)
             } else {

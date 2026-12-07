@@ -31,7 +31,7 @@ object D2TxPathTelemetry {
         sessionId: String,
         event: Event,
     ) {
-        if (!D2SendChainRuntime.captureChainObserveEnabled) return
+        if (!D2SendChainRuntime.txPathTelemetryEnabled) return
         val sec = System.currentTimeMillis() / 1000L
         val existing = bucketBySession[sessionId]
         if (existing != null && existing.epochSecond != sec) {

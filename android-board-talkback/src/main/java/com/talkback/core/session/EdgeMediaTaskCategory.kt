@@ -10,7 +10,8 @@ enum class EdgeMediaTaskCategory {
 fun EdgeMediaTaskType.contractCategory(): EdgeMediaTaskCategory = when (this) {
     EdgeMediaTaskType.SRD_APPLY -> EdgeMediaTaskCategory.MEDIA_CRITICAL
     EdgeMediaTaskType.PLAYBACK_CONTROL,
-    EdgeMediaTaskType.ICE_CONTROL -> EdgeMediaTaskCategory.MEDIA_CONTROL
+    EdgeMediaTaskType.ICE_CONTROL,
+    EdgeMediaTaskType.RESIDUAL_PC_PROBE -> EdgeMediaTaskCategory.MEDIA_CONTROL
     EdgeMediaTaskType.AUDIO_LEVEL_REFRESH -> EdgeMediaTaskCategory.OBSERVATION
     EdgeMediaTaskType.OTHER -> EdgeMediaTaskCategory.MEDIA_CONTROL
 }

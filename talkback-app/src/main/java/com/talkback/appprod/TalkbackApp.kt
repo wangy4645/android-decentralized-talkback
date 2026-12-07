@@ -15,6 +15,8 @@ import com.talkback.core.conference.session.integration.MixCombineModeFieldExper
 import com.talkback.core.conference.session.integration.MixOutputMakeupFieldExperiment
 import com.talkback.core.conference.session.integration.D2CaptureObserveBridge
 import com.talkback.core.conference.session.integration.D2SendChainRuntime
+import com.talkback.core.webrtc.AecExperimentRuntime
+import com.talkback.core.webrtc.EchoAecCandidateConfig
 import com.talkback.core.webrtc.CapturePcmAbDiagnostic
 import com.talkback.core.conference.session.integration.M01GatedTxEncodeLevelRuntime
 import com.talkback.core.conference.session.integration.ShadowTxEncodePcmFieldCapture
@@ -48,11 +50,14 @@ class TalkbackApp : Application() {
     override fun onCreate() {
         super.onCreate()
         // Opt-in only: unset debug.talkback.aqc.* keeps AQC flags at production defaults (off).
+        AecExperimentRuntime.applyOptionalDebugSystemProperties()
         AqcRuntime.applyOptionalDebugSystemProperties()
         ShadowTxEncodePcmFieldCapture.installApplicationContext(this)
         ShadowTxEncodePcmFieldCapture.applyOptionalDebugSystemProperties()
         M01GatedTxEncodeLevelRuntime.applyOptionalDebugSystemProperties()
         D2SendChainRuntime.applyOptionalDebugSystemProperties()
+        EchoAecCandidateConfig.applyOptionalDebugSystemProperties()
+        EchoAecCandidateConfig.logStartupConfig()
         if (D2SendChainRuntime.captureChainObserveEnabled) {
             CapturePcmAbDiagnostic.enabled = true
             D2CaptureObserveBridge.installIfNeeded()

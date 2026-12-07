@@ -1,7 +1,7 @@
 package com.talkback.core.session
 
 /**
- * OPS-07: guard [purgeResidualConferencePeerConnections] from releasing a legitimate
+ * OPS-07: guard residual conference PC purge from releasing a legitimate
  * outstanding offerer negotiation (handoff active + host-local offer lineage).
  */
 object ConferenceResidualPcPurgeSupport {

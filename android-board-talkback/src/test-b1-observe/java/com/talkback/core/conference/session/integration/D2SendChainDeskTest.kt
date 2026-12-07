@@ -14,6 +14,7 @@ class D2SendChainDeskTest {
     fun tearDown() {
         D2SendChainRuntime.postApmMuxEnabled = false
         D2SendChainRuntime.captureChainObserveEnabled = false
+        D2SendChainRuntime.txPathTelemetryEnabled = false
         D2SendChainRuntime.sendHeadroomEnabled = false
         D2TxPathTelemetry.lastForwardedPath = "PRE_APM"
         AqcRuntime.resetToProductionDefaults()
@@ -27,6 +28,15 @@ class D2SendChainDeskTest {
             CapturePcmMeasurementPoint.POST_HW_PRE_WEBRTC_APM,
             Profile01ShadowMulticastTransmitSeam.currentWireAuthorityMeasurementPoint(),
         )
+    }
+
+    @Test
+    fun echoTeamCandidate_postMuxOn_captureObserveOff_txPathTelemetryOn() {
+        D2SendChainRuntime.postApmMuxEnabled = true
+        D2SendChainRuntime.captureChainObserveEnabled = false
+        D2SendChainRuntime.txPathTelemetryEnabled = true
+        D2TxPathTelemetry.lastForwardedPath = "POST_APM"
+        assertFalse(Profile01ShadowMulticastTransmitSeam.usesPreApmMicFrameSource())
     }
 
     @Test

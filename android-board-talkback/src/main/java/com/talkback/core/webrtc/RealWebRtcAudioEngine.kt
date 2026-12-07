@@ -19,6 +19,8 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -79,9 +81,25 @@ class RealWebRtcAudioEngine(
     @Volatile
     private var installedProgramSenderId: String = "none"
     private var inboundPcmSink: InboundPcmSink? = null
+    /** One native [AudioTrack.addSink] bridge per remote track id (forwards to [inboundPcmSink]). */
+    private val inboundSinkBridgeByTrackId = ConcurrentHashMap<String, Any>()
+    private val inboundPcmForwarder =
+        InboundPcmSink { audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames ->
+            inboundPcmSink?.onPcm(
+                audioData,
+                bitsPerSample,
+                sampleRate,
+                numberOfChannels,
+                numberOfFrames,
+            )
+        }
     private var programAudioSource: org.webrtc.AudioSource? = null
     private var programAudioTrack: AudioTrack? = null
     private var programCapturerObserver: Any? = null
+    @Volatile
+    private var programCapturerOnDataMethod: Method? = null
+    @Volatile
+    private var cachedProgramSenderSnapshot: ProgramSenderSnapshot = ProgramSenderSnapshot.NONE
 
     override fun setOnLocalIceCandidate(listener: (String) -> Unit) {
         localIceListener = listener
@@ -157,6 +175,7 @@ class RealWebRtcAudioEngine(
         localAudioTrack.setEnabled(false)
         // Seed SCTP into the first offer/answer so negotiated bulk DC can reach OPEN.
         bulkDataChannelSeam.openOutbound(peerConnection)
+        refreshProgramSenderSnapshot()
     }
 
     private fun warnJni(op: String) {
@@ -452,6 +471,7 @@ class RealWebRtcAudioEngine(
                 programAudioTrack?.setEnabled(enabled)
             }
         }
+        refreshProgramSenderSnapshot()
     }
 
     override fun setMuted(muted: Boolean) {
@@ -462,6 +482,8 @@ class RealWebRtcAudioEngine(
             programAudioTrack?.setEnabled(false)
         } else if (capturing.get()) {
             applyCaptureEnabled(true)
+        } else {
+            refreshProgramSenderSnapshot()
         }
     }
 
@@ -482,6 +504,8 @@ class RealWebRtcAudioEngine(
         }
         if (capturing.get()) {
             applyCaptureEnabled(true)
+        } else {
+            refreshProgramSenderSnapshot()
         }
     }
 
@@ -501,10 +525,8 @@ class RealWebRtcAudioEngine(
         warnJni("feedProgramPcm")
         if (released || programRelayMode != ProgramRelayMode.PROGRAM) return
         val observer = programCapturerObserver ?: return
+        val method = programCapturerOnDataMethod ?: resolveProgramCapturerOnDataMethod(observer) ?: return
         runCatching {
-            val method = observer.javaClass.methods.firstOrNull { method ->
-                method.name == "onData" && method.parameterCount == 6
-            } ?: return
             method.invoke(
                 observer,
                 audioData,
@@ -512,26 +534,41 @@ class RealWebRtcAudioEngine(
                 sampleRate,
                 numberOfChannels,
                 numberOfFrames,
-                System.nanoTime()
+                System.nanoTime(),
             )
         }.onFailure { TalkbackLog.w("Program PCM inject failed: ${it.message}") }
     }
 
+    /**
+     * Observation only — safe on real-time threads: reads [cachedProgramSenderSnapshot]
+     * refreshed on control paths when tracks are installed or toggled.
+     */
     override fun programSenderSnapshot(): ProgramSenderSnapshot? {
         if (released) return ProgramSenderSnapshot.NONE
-        val programId = programAudioTrack?.id() ?: "none"
-        return when (programRelayMode) {
-            ProgramRelayMode.PROGRAM -> installedTrackSnapshot(
-                senderId = installedProgramSenderId,
-                track = programAudioTrack,
-                expectedTrackId = programId,
-            )
-            ProgramRelayMode.MICROPHONE -> installedTrackSnapshot(
-                senderId = installedMicSenderId,
-                track = localAudioTrack,
-                expectedTrackId = programId,
-            )
+        return cachedProgramSenderSnapshot
+    }
+
+    private fun refreshProgramSenderSnapshot() {
+        if (released) {
+            cachedProgramSenderSnapshot = ProgramSenderSnapshot.NONE
+            return
         }
+        val programId = programAudioTrack?.id() ?: "none"
+        cachedProgramSenderSnapshot =
+            when (programRelayMode) {
+                ProgramRelayMode.PROGRAM ->
+                    installedTrackSnapshot(
+                        senderId = installedProgramSenderId,
+                        track = programAudioTrack,
+                        expectedTrackId = programId,
+                    )
+                ProgramRelayMode.MICROPHONE ->
+                    installedTrackSnapshot(
+                        senderId = installedMicSenderId,
+                        track = localAudioTrack,
+                        expectedTrackId = programId,
+                    )
+            }
     }
 
     private fun installedTrackSnapshot(
@@ -547,6 +584,15 @@ class RealWebRtcAudioEngine(
             readyState = track?.state()?.name ?: "none",
             lastReplaceAt = "none",
         )
+    }
+
+    private fun resolveProgramCapturerOnDataMethod(observer: Any): Method? {
+        val method =
+            observer.javaClass.methods.firstOrNull { candidate ->
+                candidate.name == "onData" && candidate.parameterCount == 6
+            }
+        programCapturerOnDataMethod = method
+        return method
     }
 
     private fun copySenderId(sender: RtpSender?): String {
@@ -598,6 +644,7 @@ class RealWebRtcAudioEngine(
         inboundLevel = 0f
         outboundLevel = 0f
         localAudioTrack.setEnabled(false)
+        detachAllInboundSinkBridges()
         remoteAudioTracks.forEach { it.setEnabled(false) }
         remoteAudioTracks.clear()
         programAudioTrack?.setEnabled(false)
@@ -608,6 +655,8 @@ class RealWebRtcAudioEngine(
         programCapturerObserver = null
         installedProgramSenderId = "none"
         installedMicSenderId = "none"
+        cachedProgramSenderSnapshot = ProgramSenderSnapshot.NONE
+        programCapturerOnDataMethod = null
         pendingRemoteCandidates.clear()
         MediaObservabilityLog.pcCloseEnter(moduleTag)
         runCatching { peerConnection.close() }
@@ -750,19 +799,35 @@ class RealWebRtcAudioEngine(
     }
 
     private fun attachInboundSink(audioTrack: AudioTrack) {
-        val sink = inboundPcmSink ?: return
-        // Production AAR lacks AudioTrack.nativeWrapSink; uncaught ULE on signaling_thread
-        // aborts WebRTC via JNI ExceptionCheck (M01 field: SIGABRT during SRD/onTrack).
-        try {
-            audioTrack.addSink { audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames, _ ->
-                sink.onPcm(audioData, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames)
-            }
-        } catch (e: UnsatisfiedLinkError) {
+        if (!EchoAecCandidateConfig.remoteReceivePcmCallbackEnabled) {
             TalkbackLog.w(
-                "INBOUND_SINK_UNAVAILABLE track=${audioTrack.id()} " +
-                    "tag=${playbackDiagnosticTag ?: "unknown"} reason=${e.message}"
+                "ECHO_REMOTE_PCM_CALLBACK_SKIPPED track=${audioTrack.id()} " +
+                    "tag=${playbackDiagnosticTag ?: "unknown"} reason=candidate_step_b_disabled",
+            )
+            return
+        }
+        if (inboundPcmSink == null) return
+        val trackId = audioTrack.id()
+        if (inboundSinkBridgeByTrackId.containsKey(trackId)) return
+        val bridge =
+            WebRtcAudioTrackSinkCompat.attachInboundPcmSink(
+                audioTrack = audioTrack,
+                sink = inboundPcmForwarder,
+                diagnosticTag = playbackDiagnosticTag,
+            ) ?: return
+        inboundSinkBridgeByTrackId[trackId] = bridge
+    }
+
+    private fun detachAllInboundSinkBridges() {
+        inboundSinkBridgeByTrackId.forEach { (trackId, bridge) ->
+            val track = remoteAudioTracks.firstOrNull { it.id() == trackId } ?: return@forEach
+            WebRtcAudioTrackSinkCompat.detachInboundPcmSink(
+                audioTrack = track,
+                bridge = bridge,
+                diagnosticTag = playbackDiagnosticTag,
             )
         }
+        inboundSinkBridgeByTrackId.clear()
     }
 
     private fun ensureProgramTrack() {
@@ -782,6 +847,8 @@ class RealWebRtcAudioEngine(
             field.isAccessible = true
             field.get(source)
         }.getOrNull()
+        programCapturerObserver?.let { resolveProgramCapturerOnDataMethod(it) }
+        refreshProgramSenderSnapshot()
     }
 
     private fun currentLocalSdp(): String {

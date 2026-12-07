@@ -1,6 +1,7 @@
 package com.talkback.core.conference.session.integration.cutover
 
 import android.content.Context
+import com.talkback.BuildConfig
 import com.talkback.core.conference.runtime.AndroidAudioTrackPlayoutSeam
 import com.talkback.core.conference.runtime.AudioTrackPlayoutSeam
 import com.talkback.core.conference.runtime.MixedBlock
@@ -132,7 +133,9 @@ class AudiblePlayoutOwnershipSeam(
                 false
             }
             PlayoutMode.MULTICAST_PRODUCTION -> {
-                MulticastApmReverseFeed.submitPlayoutPcm(block.samples)
+                if (!BuildConfig.STEP3_ISO) {
+                    MulticastApmReverseFeed.submitPlayoutPcm(block.samples)
+                }
                 deskTestOnProductionWrite?.invoke(block)
                 productionSeam?.write(block, nowMs) ?: false
             }

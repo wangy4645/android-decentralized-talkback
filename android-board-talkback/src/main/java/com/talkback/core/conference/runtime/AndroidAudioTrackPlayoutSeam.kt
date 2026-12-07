@@ -6,7 +6,9 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Build
 import android.os.SystemClock
+import com.talkback.BuildConfig
 import com.talkback.core.conference.session.D1EmptyTickPlayoutFill
+import com.talkback.core.webrtc.MulticastApmReverseFeed
 import com.talkback.core.conference.session.integration.Profile01ShadowRuntimeObservability
 import com.talkback.core.conference.session.integration.cutover.ReplacementCutoverObservability
 
@@ -131,6 +133,12 @@ class AndroidAudioTrackPlayoutSeam(
                 D1EmptyTickPlayoutFill.PlayoutWriteAction.SKIP -> return false
             }
         val requestedSamples = pcm.size
+        val writeLease =
+            if (BuildConfig.STEP3_ISO) {
+                MulticastApmReverseFeed.playoutLeaseForWrite()
+            } else {
+                0L
+            }
         val startNs = System.nanoTime()
         val written =
             current.write(
@@ -147,6 +155,13 @@ class AndroidAudioTrackPlayoutSeam(
         refreshUnderrunCount()
         val ok = written > 0
         if (ok) {
+            if (BuildConfig.STEP3_ISO && writeLease != 0L) {
+                MulticastApmReverseFeed.submitAcceptedPlayoutPcm(
+                    pcm = pcm,
+                    writtenSamples = written,
+                    writeLease = writeLease,
+                )
+            }
             D1EmptyTickPlayoutFill.onSuccessfulWrite(action, emptyTickFillState)
             successfulWrites += 1
         } else {

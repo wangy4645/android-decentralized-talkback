@@ -124,7 +124,9 @@ import com.talkback.core.session.ConferenceGroupAcceptDispatchSupport
 import com.talkback.core.session.ConferenceGroupAcceptNegotiationContract
 import com.talkback.core.session.ConferenceHostGroupAcceptSupport
 import com.talkback.core.session.ConferenceHostRejoinOfferConvergenceContract
+import com.talkback.core.session.ConferenceResidualPcPurgeRuntime
 import com.talkback.core.session.ConferenceResidualPcPurgeSupport
+import com.talkback.core.session.ResidualPcProbeCoalescer
 import com.talkback.core.session.ConferenceSrdObservability
 import com.talkback.core.session.EdgeMediaTaskType
 import com.talkback.core.session.PeerMediaExecutors
@@ -1718,6 +1720,7 @@ class TalkbackCoordinator(
     }
 
     private val pendingConferenceSdpApply = ConcurrentHashMap.newKeySet<String>()
+    private val residualPcProbeCoalescer = ResidualPcProbeCoalescer()
     private val conferenceSdpApplyGate = ConferenceEdgeSdpApplyGate()
     private val conferenceNativeExecutionDomain = ConferenceNativeExecutionDomain()
     private val conferenceFailureRuntimeWiring = ConferenceFailureRuntimeWiring(
@@ -14618,7 +14621,11 @@ class TalkbackCoordinator(
         val sessionId = session.id
         val edgeKey = conferenceMediaEdgeKey(sessionId, moduleId)
         val polite = politeForMeshPair(moduleId)
-        purgeResidualConferencePeerConnections(session, activeModuleId = moduleId)
+        scheduleResidualConferencePeerConnectionPurge(
+            session = session,
+            activeModuleId = moduleId,
+            trigger = "conference_accept_media",
+        )
         log("CONFERENCE_MEMBER_ACCEPTED session=$sessionId peer=$moduleId")
         logGroupAcceptExec(stage = "MEMBER_ACCEPTED_FACT", sessionId = sessionId, peer = moduleId)
         maybeRepublishMediaKeyPackageAfterPeerBind(
@@ -14879,7 +14886,10 @@ class TalkbackCoordinator(
             return
         }
         conferenceAdmissionTracker.markReadyIfAbsent(conferenceAdmissionKey(session.id, moduleId))
-        purgeResidualConferencePeerConnections(session)
+        scheduleResidualConferencePeerConnectionPurge(
+            session = session,
+            trigger = "answer_settled",
+        )
         maybeRepublishMediaKeyPackageAfterPeerBind(
             session = session,
             remoteModuleId = moduleId,
@@ -16037,50 +16047,144 @@ class TalkbackCoordinator(
 
     /**
      * G2-RCA2 Step 2c: drop conference PCs stuck in offerer-wait with no remote answer.
-     * Heartbeat-only roster peers (e.g. M04 on another L3) keep a third attached PC alive and
-     * drive cross-edge getStats during host SRD.
+     * Coordinator never calls negotiation JNI synchronously; probes run on per-edge executors.
      */
-    private fun purgeResidualConferencePeerConnections(
+    private fun scheduleResidualConferencePeerConnectionPurge(
         session: TalkbackSession,
         activeModuleId: String? = null,
+        trigger: String,
     ) {
         if (session.type != SessionType.CONFERENCE || !session.accepted || !isConferenceHostSession(session)) {
             return
         }
+        val sessionId = session.id
         val pendingSrdPeers = pendingConferenceSdpApply.mapNotNull { edgeKey ->
             edgeKey.substringAfter('|', missingDelimiterValue = "").takeIf { it.isNotEmpty() }
         }.toSet()
         conferenceMemberRemoteIds(session).forEach { moduleId ->
-            if (moduleId == activeModuleId || moduleId in pendingSrdPeers) return@forEach
-            if (qosMonitor.isConferenceConnected(moduleId)) return@forEach
-            val engine = mediaRegistry.getConference(moduleId) ?: return@forEach
-            val snap = engine.negotiationSnapshot()
-            val stuckOfferer = snap.signalingState == "HAVE_LOCAL_OFFER" && snap.remoteDescriptionType == null
-            if (!stuckOfferer) return@forEach
-            val hostOutstandingLineage = lastConferenceOfferLineageByEdge["${session.id}|$moduleId"]
-            val handoffActive = conferenceAdmissionTracker.isAdmissionHandoffActive(
-                conferenceAdmissionKey(session.id, moduleId)
-            )
+            val engine = mediaRegistry.getConference(moduleId)
             if (
-                ConferenceResidualPcPurgeSupport.isProtectedOutstandingNegotiation(
-                    stuckOfferer = stuckOfferer,
-                    admissionHandoffActive = handoffActive,
-                    hostOutstandingOfferLineageId = hostOutstandingLineage,
+                !ConferenceResidualPcPurgeRuntime.shouldScheduleProbe(
+                    moduleId = moduleId,
+                    activeModuleId = activeModuleId,
+                    pendingSrdPeers = pendingSrdPeers,
+                    isConferenceConnected = qosMonitor.isConferenceConnected(moduleId),
+                    hasEngine = engine != null,
                 )
             ) {
+                return@forEach
+            }
+            val edgeKey = conferenceMediaEdgeKey(sessionId, moduleId)
+            if (!residualPcProbeCoalescer.tryBegin(edgeKey)) {
                 log(
-                    "${sessionTag(session)} CONFERENCE_RESIDUAL_PC_SKIP peer=$moduleId " +
-                        "reason=protected_outstanding_negotiation " +
-                        "offerLineageId=${hostOutstandingLineage ?: ConferenceRealizationLineage.UNKNOWN}"
+                    "${sessionTag(session)} CONFERENCE_RESIDUAL_PC_PROBE_MERGE peer=$moduleId " +
+                        "trigger=$trigger edgeKey=$edgeKey"
                 )
                 return@forEach
             }
-            log(
-                "${sessionTag(session)} CONFERENCE_RESIDUAL_PC_PURGE peer=$moduleId " +
-                    "pcHash=${engine.diagnosticPeerConnectionHash()} origin=unconnected_offerer"
+            val pcGeneration = mediaRegistry.meshSessionState(moduleId)?.generation ?: -1L
+            val ticket = ConferenceResidualPcPurgeRuntime.ProbeTicket(
+                sessionId = sessionId,
+                moduleId = moduleId,
+                engineIdentity = System.identityHashCode(engine),
+                pcGeneration = pcGeneration,
+                trigger = trigger,
             )
-            releasePeerMediaOnly(session, moduleId)
+            log(
+                "${sessionTag(session)} CONFERENCE_RESIDUAL_PC_PROBE_SCHEDULE peer=$moduleId " +
+                    "trigger=$trigger pcGeneration=$pcGeneration edgeKey=$edgeKey"
+            )
+            val probeEngine = engine!!
+            ConferenceMediaJniAffinity.dispatch(
+                peerMediaExecutors,
+                sessionId,
+                moduleId,
+                EdgeMediaTaskType.RESIDUAL_PC_PROBE,
+                origin = "residual_pc_probe_$trigger",
+            ) {
+                val snapshotResult = try {
+                    val snap = probeEngine.negotiationSnapshot()
+                    ConferenceResidualPcPurgeRuntime.classifyNegotiationSnapshot(
+                        signalingState = snap.signalingState,
+                        remoteDescriptionType = snap.remoteDescriptionType,
+                    )
+                } catch (_: Throwable) {
+                    ConferenceResidualPcPurgeRuntime.ProbeSnapshotResult.INCONCLUSIVE
+                }
+                runOnCoordinator {
+                    completeResidualConferencePeerConnectionPurge(
+                        edgeKey = edgeKey,
+                        ticket = ticket,
+                        snapshotResult = snapshotResult,
+                    )
+                }
+            }
         }
+    }
+
+    private fun completeResidualConferencePeerConnectionPurge(
+        edgeKey: String,
+        ticket: ConferenceResidualPcPurgeRuntime.ProbeTicket,
+        snapshotResult: ConferenceResidualPcPurgeRuntime.ProbeSnapshotResult,
+    ) {
+        residualPcProbeCoalescer.end(edgeKey)
+        val session = sessions[ticket.sessionId]
+        val sessionStillHost =
+            session != null &&
+                session.type == SessionType.CONFERENCE &&
+                session.accepted &&
+                isConferenceHostSession(session)
+        val engine = mediaRegistry.getConference(ticket.moduleId)
+        val engineIdentityMatches = engine != null && System.identityHashCode(engine) == ticket.engineIdentity
+        val pcGenerationMatches =
+            mediaRegistry.meshSessionState(ticket.moduleId)?.generation == ticket.pcGeneration
+        val isPendingSrd = pendingConferenceSdpApply.contains(edgeKey)
+        val handoffActive = session?.let {
+            conferenceAdmissionTracker.isAdmissionHandoffActive(
+                conferenceAdmissionKey(it.id, ticket.moduleId)
+            )
+        } ?: false
+        val hostOutstandingLineage = lastConferenceOfferLineageByEdge[edgeKey]
+        val shouldRelease = ConferenceResidualPcPurgeRuntime.shouldReleaseAfterProbe(
+            snapshotResult = snapshotResult,
+            sessionStillHostConference = sessionStillHost,
+            engineIdentityMatches = engineIdentityMatches,
+            pcGenerationMatches = pcGenerationMatches,
+            isConferenceConnected = qosMonitor.isConferenceConnected(ticket.moduleId),
+            isPendingSrd = isPendingSrd,
+            admissionHandoffActive = handoffActive,
+            hostOutstandingOfferLineageId = hostOutstandingLineage,
+        )
+        if (!shouldRelease) {
+            val reason = when {
+                snapshotResult == ConferenceResidualPcPurgeRuntime.ProbeSnapshotResult.INCONCLUSIVE ->
+                    "probe_inconclusive"
+                snapshotResult == ConferenceResidualPcPurgeRuntime.ProbeSnapshotResult.NOT_STUCK_OFFERER ->
+                    "not_stuck_offerer"
+                !sessionStillHost -> "session_gone"
+                !engineIdentityMatches || !pcGenerationMatches -> "engine_stale"
+                qosMonitor.isConferenceConnected(ticket.moduleId) -> "now_connected"
+                isPendingSrd -> "pending_srd"
+                ConferenceResidualPcPurgeSupport.isProtectedOutstandingNegotiation(
+                    stuckOfferer = true,
+                    admissionHandoffActive = handoffActive,
+                    hostOutstandingOfferLineageId = hostOutstandingLineage,
+                ) -> "protected_outstanding_negotiation"
+                else -> "unknown"
+            }
+            log(
+                "${session?.let { sessionTag(it) } ?: ticket.sessionId} " +
+                    "CONFERENCE_RESIDUAL_PC_PROBE_SKIP peer=${ticket.moduleId} reason=$reason " +
+                    "trigger=${ticket.trigger} result=$snapshotResult"
+            )
+            return
+        }
+        log(
+            "${sessionTag(session!!)} CONFERENCE_RESIDUAL_PC_PURGE peer=${ticket.moduleId} " +
+                "pcHash=${engine?.diagnosticPeerConnectionHash()} origin=async_unconnected_offerer " +
+                "trigger=${ticket.trigger}"
+        )
+        releasePeerMediaOnly(session, ticket.moduleId)
     }
 
     private fun meshMediaModuleIds(session: TalkbackSession): Set<String> {

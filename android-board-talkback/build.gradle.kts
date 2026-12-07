@@ -7,6 +7,62 @@ android {
     namespace = "com.talkback"
     compileSdk = 34
 
+    buildFeatures {
+        buildConfig = true
+    }
+
+    flavorDimensions += "webrtc"
+    productFlavors {
+        create("f8prod") {
+            dimension = "webrtc"
+            isDefault = true
+            buildConfigField("boolean", "STEP3_ISO", "false")
+            buildConfigField("boolean", "ECHO_AEC_TEAM_CANDIDATE", "false")
+        }
+        create("step3iso") {
+            dimension = "webrtc"
+            buildConfigField("boolean", "STEP3_ISO", "true")
+            buildConfigField("boolean", "ECHO_AEC_TEAM_CANDIDATE", "false")
+            ndk {
+                abiFilters.clear()
+                abiFilters += "arm64-v8a"
+            }
+        }
+        create("f8reversem1") {
+            dimension = "webrtc"
+            buildConfigField("boolean", "STEP3_ISO", "false")
+            buildConfigField("boolean", "ECHO_AEC_TEAM_CANDIDATE", "false")
+            ndk {
+                abiFilters.clear()
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            }
+        }
+        create("f8prodm1") {
+            dimension = "webrtc"
+            // Team echo/AEC candidate: prod applicationId, M1 .so, step3 lease reverse + POST mux defaults.
+            buildConfigField("boolean", "STEP3_ISO", "true")
+            buildConfigField("boolean", "ECHO_AEC_TEAM_CANDIDATE", "true")
+            ndk {
+                abiFilters.clear()
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
+        }
+    }
+
+    sourceSets {
+        getByName("f8prod") {
+            java.srcDir("src/webrtc-apm-pcm-bridge/java")
+        }
+        getByName("f8reversem1") {
+            java.srcDir("src/f8prod/java")
+            java.srcDir("src/webrtc-apm-pcm-bridge/java")
+        }
+        getByName("f8prodm1") {
+            java.srcDir("src/step3iso/java")
+            java.srcDir("src/webrtc-apm-pcm-bridge/java")
+        }
+    }
+
     defaultConfig {
         minSdk = 26
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -75,6 +131,12 @@ android {
             java.setSrcDirs(listOf("src/test-b1-observe/java"))
         }
         logger.lifecycle("b1DeskOnly: unit test sources limited to src/test-b1-observe")
+    }
+    if (project.hasProperty("step3LeaseDeskOnly")) {
+        sourceSets.getByName("test") {
+            java.setSrcDirs(listOf("src/test-step3-lease/java"))
+        }
+        logger.lifecycle("step3LeaseDeskOnly: unit test sources limited to src/test-step3-lease")
     }
     if (project.hasProperty("groupIceChannelSyncOnly")) {
         sourceSets.getByName("test") {
@@ -345,19 +407,22 @@ dependencies {
     // org.webrtc:google-webrtc 已从公共仓库下架，使用 Stream 维护的 Maven 发行版（同 org.webrtc 包名）
     val prodAar = rootProject.file("libs/talkback-production-stream-webrtc-android.aar")
     val pnsrdInstAar = rootProject.file("libs/pnsrd-inst-1-stream-webrtc-android.aar")
-    when {
-        prodAar.exists() -> {
-            logger.lifecycle("production-f8-fix1: using local production AAR ${prodAar.absolutePath}")
-            implementation("io.getstream:stream-webrtc-android:1.3.10-talkback-f8-fix1")
+    val f8Coord =
+        when {
+            prodAar.exists() -> {
+                logger.lifecycle("f8prod: local production AAR ${prodAar.absolutePath}")
+                "io.getstream:stream-webrtc-android:1.3.10-talkback-f8-fix1"
+            }
+            pnsrdInstAar.exists() -> {
+                logger.lifecycle("f8prod: pnsrd-inst-1 AAR ${pnsrdInstAar.absolutePath}")
+                "io.getstream:stream-webrtc-android:1.3.10-pnsrd-inst-1"
+            }
+            else -> "io.getstream:stream-webrtc-android:1.3.10"
         }
-        pnsrdInstAar.exists() -> {
-            logger.lifecycle("pnsrd-inst-1: using local instrumentation AAR ${pnsrdInstAar.absolutePath}")
-            implementation("io.getstream:stream-webrtc-android:1.3.10-pnsrd-inst-1")
-        }
-        else -> {
-            implementation("io.getstream:stream-webrtc-android:1.3.10")
-        }
-    }
+    add("f8prodImplementation", f8Coord)
+    add("step3isoImplementation", "io.getstream:stream-webrtc-android:1.3.10-talkback-f8-reverse-m1")
+    add("f8reversem1Implementation", "io.getstream:stream-webrtc-android:1.3.10-talkback-f8-reverse-m1")
+    add("f8prodm1Implementation", "io.getstream:stream-webrtc-android:1.3.10-talkback-f8-reverse-m1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")

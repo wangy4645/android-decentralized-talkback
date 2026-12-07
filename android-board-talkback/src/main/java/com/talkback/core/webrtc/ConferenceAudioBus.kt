@@ -103,14 +103,26 @@ class ConferenceAudioBus(
         if (targets.isEmpty()) return
         programDownlink.bumpRoutingGeneration()
 
-        val taps = remoteIds.mapNotNull { sourceId ->
-            val engine = engineLookup(sourceId) ?: return@mapNotNull null
-            InboundAudioTap(engine) { buffer, bits, rate, channels, frames ->
-                onInboundPcm?.invoke(view.sessionId, sourceId)
-                val frame = PcmFrameCodec.fromInbound(buffer, bits, rate, channels, frames) ?: return@InboundAudioTap
-                dispatchRemoteFrame(view.sessionId, sourceId, frame)
+        val taps =
+            if (EchoAecCandidateConfig.active && !EchoAecCandidateConfig.remoteReceivePcmCallbackEnabled) {
+                TalkbackLog.w(
+                    "CONFERENCE_AUDIO_BUS_BYPASS session=${view.sessionId} " +
+                        "reason=remote_pcm_callback_disabled " +
+                        "feature=MCU_LITE_INBOUND remoteCount=${remoteIds.size}",
+                )
+                emptyList()
+            } else {
+                remoteIds.mapNotNull { sourceId ->
+                    val engine = engineLookup(sourceId) ?: return@mapNotNull null
+                    InboundAudioTap(engine) { buffer, bits, rate, channels, frames ->
+                        onInboundPcm?.invoke(view.sessionId, sourceId)
+                        val frame =
+                            PcmFrameCodec.fromInbound(buffer, bits, rate, channels, frames)
+                                ?: return@InboundAudioTap
+                        dispatchRemoteFrame(view.sessionId, sourceId, frame)
+                    }
+                }
             }
-        }
 
         sessions[view.sessionId] = SessionRelayState(view, targets, taps)
         TalkbackLog.i(

@@ -14,6 +14,7 @@ enum class EdgeMediaTaskType {
     PLAYBACK_CONTROL,
     ICE_CONTROL,
     AUDIO_LEVEL_REFRESH,
+    RESIDUAL_PC_PROBE,
     OTHER
 }
 

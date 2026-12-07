@@ -56,6 +56,36 @@ class ConcentusOpusEncoderSeamTest {
         encoder.release()
     }
 
+    @Test
+    fun assertionErrorDuringEncode_recreatesEncoderAndRecoversFrame() {
+        var created = 0
+        var firstInstanceRef: io.github.jaredmdobson.concentus.OpusEncoder? = null
+        val seam =
+            ConcentusOpusEncoderSeam(
+                encoderFactory = {
+                    created += 1
+                    val enc = ConcentusOpusEncoderSeam.newProductionEncoder()
+                    if (created == 1) firstInstanceRef = enc
+                    enc
+                },
+                encodeOp = { live, pcm, packet ->
+                    if (live === firstInstanceRef) {
+                        throw AssertionError()
+                    }
+                    live.encode(pcm, 0, OpusCodecConstants.FRAME_SAMPLES_20MS, packet, 0, packet.size)
+                },
+            )
+        val pcm0 = phaseTone(0)
+        val pcm1 = phaseTone(OpusCodecConstants.FRAME_SAMPLES_20MS)
+        val out0 = seam.encode(pcm0, sourceGeneration = 1L)
+        val out1 = seam.encode(pcm1, sourceGeneration = 1L)
+        assertEquals(2, created)
+        assertEquals(1L, seam.recoveryCountForHarness)
+        assertTrue(out0.isNotEmpty())
+        assertTrue(out1.isNotEmpty())
+        seam.release()
+    }
+
     private fun phaseTone(startSample: Int): ShortArray {
         val pcm = ShortArray(OpusCodecConstants.FRAME_SAMPLES_20MS)
         val freq = 440.0

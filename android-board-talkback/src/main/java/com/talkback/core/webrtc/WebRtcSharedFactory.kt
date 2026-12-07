@@ -3,6 +3,9 @@ package com.talkback.core.webrtc
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import com.talkback.core.conference.session.integration.MeetingProductMediaShadow
 import android.os.Handler
 import android.os.Looper
 import org.webrtc.PeerConnectionFactory
@@ -60,15 +63,26 @@ internal object WebRtcSharedFactory {
                         .setEnableInternalTracer(false)
                         .createInitializationOptions()
                 )
+                val useHwAec = AecExperimentRuntime.useHardwareAcousticEchoCanceler
+                val audioSource =
+                    if (useHwAec) {
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                    } else {
+                        MediaRecorder.AudioSource.MIC
+                    }
                 audioDeviceModule = JavaAudioDeviceModule.builder(appContext)
-                    .setUseHardwareAcousticEchoCanceler(true)
-                    .setUseHardwareNoiseSuppressor(true)
+                    .setAudioSource(audioSource)
+                    .setUseHardwareAcousticEchoCanceler(useHwAec)
+                    .setUseHardwareNoiseSuppressor(useHwAec)
                     .setSamplesReadyCallback(::dispatchLocalOutboundPcm)
                     .createAudioDeviceModule()
-                factory = PeerConnectionFactory.builder()
-                    .setOptions(PeerConnectionFactory.Options())
-                    .setAudioDeviceModule(requireNotNull(audioDeviceModule))
-                    .createPeerConnectionFactory()
+                logAecAdmConfig(useHwAec, audioSource)
+                factory =
+                    PeerConnectionFactory.builder()
+                        .setOptions(PeerConnectionFactory.Options())
+                        .setAudioDeviceModule(requireNotNull(audioDeviceModule))
+                        .createPeerConnectionFactory()
+                MulticastApmReverseFeed.onPeerConnectionFactoryCreated()
             }
             refCount.incrementAndGet()
             return requireNotNull(factory)
@@ -120,6 +134,26 @@ internal object WebRtcSharedFactory {
 
     private fun resetAndroidAudio() {
         // Best-effort; context may be unavailable on last release.
+    }
+
+    private fun logAecAdmConfig(requestedHwAec: Boolean, audioSource: Int) {
+        val platformHwAvailable =
+            runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(false)
+        val audioSourceName =
+            if (audioSource == MediaRecorder.AudioSource.MIC) "MIC" else "VOICE_COMMUNICATION"
+        runCatching {
+            android.util.Log.i(
+                MeetingProductMediaShadow.LOG_TAG,
+                "PROFILE01_SHADOW_RUNTIME phase=AEC_ADM_CONFIG " +
+                    "requestedUseHwAec=$requestedHwAec " +
+                    "requestedUseHwNs=$requestedHwAec " +
+                    "audioSource=$audioSourceName " +
+                    "platformBuiltInAecAvailable=$platformHwAvailable " +
+                    "googEchoCancellationConstraint=true " +
+                    "apmEchoCancellerEnabled=UNKNOWN_NEEDS_NATIVE_JNI " +
+                    "note=if hw attached WebRTC may set apm echo_canceller.enabled=false",
+            )
+        }
     }
 
     private fun dispatchLocalOutboundPcm(samples: JavaAudioDeviceModule.AudioSamples) {
