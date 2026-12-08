@@ -100,7 +100,7 @@ class Profile01GurgleSharedDecoderDeskTest {
 
         val assembly = ConferenceMulticastRealMediaAssembly.createHarness()
 
-        val sharedSeam = assembly.decoderSeam
+        val sharedSeam = assembly.decoderSeam as ConcentusOpusDecoderSeam
 
         val sharedStore = assembly.opusPayloadStore
 

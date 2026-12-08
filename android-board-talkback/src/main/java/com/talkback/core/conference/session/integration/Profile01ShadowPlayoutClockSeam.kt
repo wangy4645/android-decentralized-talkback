@@ -1,5 +1,6 @@
 package com.talkback.core.conference.session.integration
 
+import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
 import com.talkback.core.conference.runtime.MixedBlock
@@ -283,6 +284,9 @@ class Profile01ShadowPlayoutClockSeam(
         if (!hasSession(session.sessionId)) return
         val wiring = wiringProvider() ?: return
         if (wiring.isIngressBlocked(session.sessionId)) return
+        val wallStartNs = System.nanoTime()
+        val cpuStartNs = Debug.threadCpuTimeNanos()
+        var prepared: PipelinePlayoutResult? = null
         try {
             wiring.withSessionPipelineLock(session.sessionId) {
                 if (!hasSession(session.sessionId)) return@withSessionPipelineLock
@@ -324,6 +328,7 @@ class Profile01ShadowPlayoutClockSeam(
                         buffered.perSourceSlots,
                     )
                 if (result != null) {
+                    prepared = result
                     session.deadlinePump.publishPrepared(result.mixCycle.mixedBlock)
                     session.mixCyclesExecuted.incrementAndGet()
                     val liveDecoders = wiring.runtimeSnapshot(session.sessionId)?.liveDecoders ?: 0
@@ -352,6 +357,16 @@ class Profile01ShadowPlayoutClockSeam(
                         audioTrackOwner = audioTrackOwner,
                     )
                 }
+            }
+            val recorded = prepared
+            if (recorded != null) {
+                Profile01DecodeBudgetTelemetry.record(
+                    sessionId = session.sessionId,
+                    decodeUs = recorded.decodeDurationUs,
+                    workerWallUs = (System.nanoTime() - wallStartNs) / 1_000L,
+                    workerCpuUs = (Debug.threadCpuTimeNanos() - cpuStartNs) / 1_000L,
+                    successfulDecodes = recorded.mixCycle.decodeInvocationIdentities.size,
+                )
             }
         } catch (t: Throwable) {
             session.tickFailures.incrementAndGet()

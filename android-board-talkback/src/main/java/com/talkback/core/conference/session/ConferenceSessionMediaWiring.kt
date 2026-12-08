@@ -23,6 +23,7 @@ import com.talkback.core.conference.transport.RelativeMediaTimeline
 import com.talkback.core.conference.session.integration.MeetingProductionMixer
 import com.talkback.core.conference.session.integration.Profile01A3MixInputTelemetry
 import com.talkback.core.conference.session.integration.Profile01A3MixOutputTelemetry
+import com.talkback.core.conference.session.integration.Profile01DecodeBudgetTelemetry
 import com.talkback.core.conference.session.integration.Profile01ShadowRuntimeObservability
 import com.talkback.core.conference.session.integration.cutover.AudiblePlayoutOwnershipSeam
 import com.talkback.core.conference.session.integration.cutover.MulticastAudibleAutomaticCutover
@@ -688,6 +689,7 @@ class ConferenceSessionMediaWiring(
             P1MulticastRxDatagramSourceTelemetry.flushActiveForTest()
             state.assembly.pipeline.transport.endScope()
             Profile01A3MixOutputTelemetry.clearSession(sessionId)
+            Profile01DecodeBudgetTelemetry.clearSession(sessionId)
             Profile01A3MixInputTelemetry.clearSession(sessionId)
             MeetingProductionMixer.clearSession(sessionId)
             PlayoutTopKDeferral.clearSession(sessionId)

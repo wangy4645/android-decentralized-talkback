@@ -11,6 +11,8 @@ $env:GRADLE_USER_HOME = "d:\workspace\project\talkback\talkback\.gradle-home"
 
 生产默认变体：`assembleF8prodDebug`（`applicationId=com.talkback.appprod`）。
 
+**f8prodm1 + Native 下行 Opus（P0）：** 先 `.\scripts\vend-libopus.ps1` 或 `.\scripts\assemble-f8prodm1-debug.ps1`，详见 [native-opus-vendor.md](native-opus-vendor.md)。
+
 ## 差异摘要
 
 | 项 | f8prod | step3iso |

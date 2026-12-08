@@ -7,6 +7,8 @@ import com.talkback.core.conference.runtime.FakeMulticastLockSeam
 import com.talkback.core.conference.runtime.MulticastSocketTransportRebindSeam
 import com.talkback.core.conference.runtime.AudioTrackPlayoutSeam
 import com.talkback.core.conference.runtime.ConcentusOpusDecoderSeam
+import com.talkback.core.conference.runtime.OpusDecodeBackend
+import com.talkback.core.conference.runtime.ProductOpusDecoderSeam
 import com.talkback.core.conference.runtime.ConferenceMediaExecutionOrchestrator
 import com.talkback.core.conference.runtime.OpusPayloadStore
 import com.talkback.core.conference.runtime.PlayoutMetricsSeam
@@ -20,7 +22,7 @@ import com.talkback.core.conference.session.integration.cutover.AudiblePlayoutOw
 data class ConferenceMulticastRealMediaAssembly(
     val pipeline: ConferenceMulticastMediaPipeline,
     val opusPayloadStore: OpusPayloadStore,
-    val decoderSeam: ConcentusOpusDecoderSeam,
+    val decoderSeam: ProductOpusDecoderSeam,
     val playoutSeam: AudioTrackPlayoutSeam,
     val playoutMetrics: PlayoutMetricsSeam,
     val orchestrator: ConferenceMediaExecutionOrchestrator,
@@ -76,7 +78,18 @@ data class ConferenceMulticastRealMediaAssembly(
          */
         fun createShadow(context: Context, sessionId: String): ConferenceMulticastRealMediaAssembly {
             val opusPayloadStore = OpusPayloadStore()
-            val decoderSeam = ConcentusOpusDecoderSeam(opusPayloadStore)
+            val selected = OpusDecodeBackend.create(opusPayloadStore)
+            Profile01ShadowRuntimeObservability.logPhase(
+                phase = "OPUS_DECODE_BACKEND",
+                sessionId = sessionId,
+                fields =
+                    mapOf(
+                        "requested" to selected.requested,
+                        "actual" to selected.actual,
+                        "reason" to selected.reason,
+                    ),
+            )
+            val decoderSeam = selected.seam
             val playoutSeam = AudiblePlayoutOwnershipSeam(context, sessionId)
             return build(
                 opusPayloadStore = opusPayloadStore,
@@ -89,7 +102,7 @@ data class ConferenceMulticastRealMediaAssembly(
 
         private fun build(
             opusPayloadStore: OpusPayloadStore,
-            decoderSeam: ConcentusOpusDecoderSeam,
+            decoderSeam: ProductOpusDecoderSeam,
             playoutSeam: AudioTrackPlayoutSeam,
             playoutMetrics: PlayoutMetricsSeam,
             resources: AndroidRuntimeResources,

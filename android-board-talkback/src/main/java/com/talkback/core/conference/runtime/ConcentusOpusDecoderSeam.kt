@@ -13,8 +13,7 @@ import kotlin.math.sin
  */
 class ConcentusOpusDecoderSeam(
     private val payloadStore: OpusPayloadStore,
-) : OpusDecodeSeam,
-    OpusDecoderLifecycleSeam {
+) : ProductOpusDecoderSeam {
     private data class DecoderEntry(
         val incarnationId: Long,
         val decoder: OpusDecoder,
@@ -25,7 +24,7 @@ class ConcentusOpusDecoderSeam(
 
     var decodeInvocationCount: Long = 0
         private set
-    var decodeSuccessCount: Long = 0
+    override var decodeSuccessCount: Long = 0
         private set
     var lastDecodeDurationUs: Long = 0
         private set

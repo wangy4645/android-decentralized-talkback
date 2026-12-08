@@ -34,6 +34,9 @@ build-*/
 .gradle-home/
 .scratch/
 
+# Native P0 — libopus source (scripts/vend-libopus.ps1); see docs/native-opus-vendor.md
+third_party/opus/
+
 # Root-level dev artifacts (keep assets under docs/ or res/)
 /*.png
 /*.jpg
