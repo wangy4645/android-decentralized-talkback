@@ -73,7 +73,6 @@ class Profile01ShadowPlayoutClockSeam(
         val mixCyclesExecuted: AtomicLong,
         val tickFailures: AtomicLong,
         val mixRunning: AtomicBoolean = AtomicBoolean(true),
-        val mixBusy: AtomicBoolean = AtomicBoolean(false),
         val mixJobs: ArrayBlockingQueue<Long> = ArrayBlockingQueue(1),
         val deadlinePump: ProductionPlayoutDeadlinePump = ProductionPlayoutDeadlinePump(),
         var mixThread: Thread? = null,
@@ -197,11 +196,7 @@ class Profile01ShadowPlayoutClockSeam(
                 } catch (_: InterruptedException) {
                     break
                 } ?: continue
-            try {
-                runMixPrepare(session, tickMediaTimeMs)
-            } finally {
-                session.mixBusy.set(false)
-            }
+            runMixPrepare(session, tickMediaTimeMs)
         }
     }
 
@@ -246,11 +241,10 @@ class Profile01ShadowPlayoutClockSeam(
             } else {
                 skipReason = if (deadlineBlock.samples.isEmpty()) "DEADLINE_EMPTY" else "WRITE_NOT_OBSERVED"
             }
-            if (session.mixBusy.compareAndSet(false, true)) {
-                if (!session.mixJobs.offer(tickMediaTimeMs)) {
-                    session.mixBusy.set(false)
-                }
-            }
+            // Coalesce latest tick into the capacity-1 queue. Never drop a tick while the
+            // mix worker is busy: that used to idle another 20 ms and turn a 21 ms decode
+            // overrun into a 40 ms DeadlinePump fadeOut/fadeIn cliff (25 Hz buzz).
+            enqueueLatestMixJob(session.mixJobs, tickMediaTimeMs)
         } catch (t: Throwable) {
             session.tickFailures.incrementAndGet()
             skipReason = "TICK_FAILED"
@@ -379,5 +373,18 @@ class Profile01ShadowPlayoutClockSeam(
 
     companion object {
         const val DEFAULT_DISARM_JOIN_TIMEOUT_MS = 2_000L
+
+        /**
+         * Keep only the newest pending mix tick in [queue]. Safe to call from the 20 ms
+         * playout deadline thread while the mix worker is still decoding.
+         */
+        internal fun enqueueLatestMixJob(
+            queue: ArrayBlockingQueue<Long>,
+            tickMediaTimeMs: Long,
+        ) {
+            if (queue.offer(tickMediaTimeMs)) return
+            queue.poll()
+            queue.offer(tickMediaTimeMs)
+        }
     }
 }
