@@ -873,6 +873,22 @@ class TalkbackRuntimeManager(private val appContext: Context) {
         }
     }
 
+    fun cancelConferenceJoin(
+        config: AppConfig,
+        sessionId: String? = null,
+        reason: String = "USER_CANCEL_JOIN",
+        caller: String = "TalkbackRuntimeManager.cancelConferenceJoin",
+    ) {
+        runCatching {
+            runtime?.cancelConferenceJoin(
+                channelId = config.defaultChannelId,
+                sessionId = sessionId?.takeIf { it.isNotBlank() },
+                reason = reason,
+                caller = caller,
+            )
+        }
+    }
+
     fun clearConferencePttCooldown(channelId: String) {
         runtime?.clearConferencePttCooldown(channelId)
     }

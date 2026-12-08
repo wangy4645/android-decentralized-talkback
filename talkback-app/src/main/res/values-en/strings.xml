@@ -133,6 +133,7 @@
     <string name="meeting_participants_presence">%1$s Participants</string>
     <string name="online_count_presence">%1$s online</string>
     <string name="meeting_tap_to_join">Tap to Join</string>
+    <string name="meeting_tap_to_rejoin">Tap to Rejoin</string>
     <string name="talk_button_meeting_control">Meeting Control</string>
     <string name="meeting_tap_to_view">Tap to View</string>
     <string name="meeting_in_progress">Meeting in progress</string>

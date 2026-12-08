@@ -43,6 +43,7 @@ data class TalkButtonPresentationLabels(
     val pttLabel: String = "PTT",
     val defaultPttHint: String = "Press & Hold\nto Talk",
     val tapToJoin: String = "Tap to Join",
+    val tapToRejoin: String = "Tap to Rejoin",
     val tapToView: String = "Tap to View",
     val reconnectFailed: String = "Reconnect failed",
     val reconnecting: String = "Reconnecting…"
@@ -91,7 +92,7 @@ object TalkButtonPresentationResolver {
         context.conferenceReconnecting ||
             context.runtimePhase == ConferenceRuntimePhase.RECOVERING ||
             context.conferenceRejoinInProgress -> labels.reconnecting
-        context.hasRejoinableMeeting -> labels.tapToJoin
+        context.hasRejoinableMeeting -> labels.tapToRejoin
         else -> labels.tapToJoin
     }
 }

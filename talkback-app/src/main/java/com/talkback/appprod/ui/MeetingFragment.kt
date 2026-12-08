@@ -164,18 +164,27 @@ class MeetingFragment : Fragment() {
         }
         val display = state.conferenceDisplay
         if (display.mediaConnecting && !viewModel.isConferenceHost() && state.conferenceActive) {
-            leaveMeeting()
+            cancelMeetingJoin()
         } else {
             minimizeMeeting()
         }
     }
 
     private fun handleMeetingCancel() {
-        leaveMeeting()
+        if (viewModel.isConferenceHost()) {
+            leaveMeeting()
+        } else {
+            cancelMeetingJoin()
+        }
     }
 
     private fun minimizeMeeting() {
         (activity as? MainActivity)?.dismissMeetingOverlay()
+    }
+
+    private fun cancelMeetingJoin() {
+        viewModel.cancelMeetingJoin()
+        minimizeMeeting()
     }
 
     private fun leaveMeeting() {
