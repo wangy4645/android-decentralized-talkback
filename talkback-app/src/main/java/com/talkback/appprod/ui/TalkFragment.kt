@@ -428,6 +428,7 @@ class TalkFragment : Fragment() {
         pttLabel = getString(R.string.ptt_label),
         defaultPttHint = getString(R.string.ptt_hold_hint_lines),
         tapToJoin = getString(R.string.meeting_tap_to_join),
+        tapToRejoin = getString(R.string.meeting_tap_to_rejoin),
         tapToView = getString(R.string.meeting_tap_to_view),
         reconnectFailed = getString(R.string.meeting_reconnect_failed),
         reconnecting = getString(R.string.meeting_reconnecting)

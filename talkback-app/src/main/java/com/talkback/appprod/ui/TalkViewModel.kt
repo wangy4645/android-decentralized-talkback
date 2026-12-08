@@ -805,6 +805,31 @@ class TalkViewModel(
         }
     }
 
+    fun cancelMeetingJoin() {
+        val sessionId = _uiState.value.meeting.sessionId ?: lastKnownConferenceSessionId
+        meetingAcceptHoldSessionId = null
+        conferenceEndReason = ConferenceEndReason.USER_LEFT
+        TalkbackLog.i("MEETING_JOIN_CANCEL_UI_ACCEPTED session=${sessionId ?: "none"}")
+        _uiState.value = overlayMeetingEnding(_uiState.value).copy(
+            conferenceRejoinInProgress = false
+        )
+        viewModelScope.launch(Dispatchers.Default) {
+            val config = configStore.load()
+            manager.cancelConferenceJoin(
+                config = config,
+                sessionId = sessionId,
+                reason = "USER_CANCEL_JOIN",
+                caller = "TalkViewModel.cancelMeetingJoin"
+            )
+            manager.clearConferencePttCooldown(config.defaultChannelId)
+            lastSyncedMeetingPreferred = false
+            manager.setMeetingPreferred(false, config.defaultChannelId)
+            manager.prioritizeNextMeshCall()
+            runCatching { manager.ensureChannelSession(config) }
+            refreshInternal()
+        }
+    }
+
     fun acceptIncomingMeeting() {
         viewModelScope.launch(Dispatchers.Default) {
             val config = configStore.load()

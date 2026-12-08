@@ -310,6 +310,15 @@ class TalkbackRuntime(
         coordinator.leaveConference(sessionId, reason, caller)
     }
 
+    fun cancelConferenceJoin(
+        channelId: String,
+        sessionId: String? = null,
+        reason: String = "USER_CANCEL_JOIN",
+        caller: String = "UNKNOWN",
+    ) {
+        coordinator.cancelConferenceJoin(channelId, sessionId, reason, caller)
+    }
+
     fun clearConferencePttCooldown(channelId: String) {
         coordinator.clearConferencePttCooldown(channelId)
     }

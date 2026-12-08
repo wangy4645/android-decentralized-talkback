@@ -134,6 +134,7 @@
     <string name="meeting_participants_presence">%1$s 位参会者</string>
     <string name="online_count_presence">%1$s 在线</string>
     <string name="meeting_tap_to_join">点击加入</string>
+    <string name="meeting_tap_to_rejoin">点击返回</string>
     <string name="talk_button_meeting_control">会议控制</string>
     <string name="meeting_tap_to_view">点击查看</string>
     <string name="meeting_in_progress">会议进行中</string>

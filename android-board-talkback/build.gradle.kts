@@ -259,6 +259,14 @@ android {
                     "com/talkback/core/discovery/FixedDiscoveryService.kt",
                     "com/talkback/core/signaling/InMemorySignalingHub.kt",
                 ),
+            "conferenceCancelRejoinDeskOnly" to
+                listOf(
+                    "com/talkback/app/ConferenceCancelRejoinTest.kt",
+                    "com/talkback/app/TalkbackCoordinatorIntegrationTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "authorityDigestPlaneDeskOnly" to
                 listOf(
                     "com/talkback/core/model/AuthorityDigestFreshnessTest.kt",

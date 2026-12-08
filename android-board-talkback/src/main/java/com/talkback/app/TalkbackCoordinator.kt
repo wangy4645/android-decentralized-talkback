@@ -2453,10 +2453,27 @@ class TalkbackCoordinator(
     private val pendingConferenceInvitesByChannel = ConcurrentHashMap<String, PendingConferenceInvite>()
     /** Participant accept: bind-drain started for this session id (coordinator thread). */
     private val conferenceAcceptBindDrainStarted = HashSet<String>()
+    private data class PendingConferenceRejoin(
+        val hostSessionId: String?,
+        val attemptId: Long,
+        val startedAtMs: Long,
+        val timeoutFuture: ScheduledFuture<*>? = null,
+    )
+
+    private data class CancelledConferenceJoinGuard(
+        val cancelledSessionId: String?,
+        val hostModuleId: String?,
+        val attemptId: Long,
+        val cancelledAtMs: Long,
+    )
+
     /** Participant-side memory after voluntary conference leave (stable room rejoin). */
     private val lastRejoinableConferenceByChannel = ConcurrentHashMap<String, RejoinableConferenceRecord>()
-    /** Host session id we are trying to re-enter (suppress first-time invite UX). */
-    private val pendingRejoinByChannel = ConcurrentHashMap<String, String>()
+    /** Active user-initiated rejoin attempt on this channel (null hostSessionId = match by channel). */
+    private val pendingRejoinByChannel = ConcurrentHashMap<String, PendingConferenceRejoin>()
+    /** Guards against late invites from a cancelled join attempt pulling the user back into meeting. */
+    private val cancelledConferenceJoinByChannel = ConcurrentHashMap<String, CancelledConferenceJoinGuard>()
+    private val conferenceJoinAttemptSeq = AtomicLong(1L)
     /**
      * P0.1: Profile01 authoritative rejoin catch-up deferred until rejoiner session bind
      * (host observes GROUP_ACCEPT). Key = sessionId|peerModuleId.
@@ -2671,16 +2688,28 @@ class TalkbackCoordinator(
 
     private fun notifySoftLeftParticipantsMeetingEnded(session: TalkbackSession) {
         if (session.type != SessionType.CONFERENCE) return
-        val leftEndpoints = linkedMapOf<String, EndpointAddress>()
-        conferenceParticipantManager.leftMemberEndpoints(session.id)?.let { leftEndpoints.putAll(it) }
+        val targets = linkedMapOf<String, EndpointAddress>()
+        conferenceParticipantManager.leftMemberEndpoints(session.id)?.let { targets.putAll(it) }
         session.leftMemberEndpoints.forEach { (moduleId, endpoint) ->
-            leftEndpoints.putIfAbsent(moduleId, endpoint)
+            targets.putIfAbsent(moduleId, endpoint)
         }
-        if (leftEndpoints.isEmpty()) return
+        session.pendingInviteeEndpoints.forEach { (moduleId, endpoint) ->
+            targets.putIfAbsent(moduleId, endpoint)
+        }
+        session.groupMembers.forEach { endpoint ->
+            val moduleId = endpoint.moduleId.value
+            if (moduleId != localModuleId.value) {
+                targets.putIfAbsent(moduleId, endpoint)
+            }
+        }
+        if (targets.isEmpty()) return
         var notified = 0
-        leftEndpoints.forEach { (moduleId, endpoint) ->
+        targets.forEach { (moduleId, endpoint) ->
             if (moduleId == localModuleId.value) return@forEach
-            val peer = session.remotePeersByModule[moduleId] ?: discoveredByModule[moduleId] ?: return@forEach
+            val peer = session.remotePeersByModule[moduleId]
+                ?: discoveredByModule[moduleId]
+                ?: signalPeersByModule[moduleId]
+                ?: return@forEach
             sendSignal(
                 peer,
                 buildSignedEnvelope(
@@ -2694,7 +2723,7 @@ class TalkbackCoordinator(
             notified++
         }
         if (notified > 0) {
-            log("[${session.traceId}] Notified $notified soft-left participant(s) of meeting end")
+            log("[${session.traceId}] Notified $notified participant(s) of meeting end")
         }
     }
 
@@ -2901,9 +2930,39 @@ class TalkbackCoordinator(
             toConferenceInviteSnapshot(pending)
         }
 
+    private fun isRejoinableConferenceHostStale(record: RejoinableConferenceRecord, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (nowMs - record.leftAtMs < config.moduleStaleMs) return false
+        return !isPeerSignalingReachable(record.hostModuleId, stateSync.get(record.hostModuleId))
+    }
+
+    private fun reconcileRejoinableConferenceFromHello(payload: HelloPayload, nowMs: Long) {
+        val entries = lastRejoinableConferenceByChannel.entries.toList()
+        if (entries.isEmpty()) return
+        entries.forEach { (channelId, record) ->
+            if (record.hostModuleId != payload.moduleId) return@forEach
+            val hostSwitchedToGroup =
+                payload.channelId == channelId &&
+                    payload.membershipSessionType == SessionType.GROUP.name
+            val hostHasNoActiveConference =
+                payload.channelId == null &&
+                    payload.membershipSessionType == null &&
+                    payload.membershipSessionId == null &&
+                    nowMs - record.leftAtMs >= config.heartbeatIntervalMs
+            if (hostSwitchedToGroup || hostHasNoActiveConference) {
+                log(
+                    "Conference rejoin hint cleared from host HELLO ch=$channelId " +
+                        "host=${payload.moduleId} sessionType=${payload.membershipSessionType ?: "IDLE"}"
+                )
+                clearConferenceRejoinState(channelId)
+            }
+        }
+    }
+
     fun rejoinableConference(channelId: String): RejoinableConferenceSnapshot? = runOnCoordinatorSync {
         val record = lastRejoinableConferenceByChannel[channelId] ?: return@runOnCoordinatorSync null
-        if (record.isExpired(ttlMs = config.rejoinableConferenceTtlMs)) {
+        if (record.isExpired(ttlMs = config.rejoinableConferenceTtlMs) ||
+            isRejoinableConferenceHostStale(record)
+        ) {
             clearConferenceRejoinState(channelId)
             return@runOnCoordinatorSync null
         }
@@ -2918,10 +2977,19 @@ class TalkbackCoordinator(
     }
 
     fun isConferenceRejoinInProgress(channelId: String): Boolean = runOnCoordinatorSync {
-        pendingRejoinByChannel.containsKey(channelId) ||
-            conferenceRejoinStartedAtByChannel[channelId]?.let {
-                System.currentTimeMillis() - it < config.conferenceReconnectTimeoutMs
-            } == true
+        val pending = pendingRejoinByChannel[channelId]
+        if (pending != null) {
+            if (System.currentTimeMillis() - pending.startedAtMs < config.conferenceReconnectTimeoutMs) {
+                return@runOnCoordinatorSync true
+            }
+            pending.timeoutFuture?.cancel(false)
+            pendingRejoinByChannel.remove(channelId, pending)
+            conferenceRejoinStartedAtByChannel.remove(channelId)
+            return@runOnCoordinatorSync false
+        }
+        conferenceRejoinStartedAtByChannel[channelId]?.let {
+            System.currentTimeMillis() - it < config.conferenceReconnectTimeoutMs
+        } == true
     }
 
     fun isConferenceReconnecting(channelId: String): Boolean = runOnCoordinatorSync {
@@ -2983,6 +3051,7 @@ class TalkbackCoordinator(
             return@runOnCoordinatorSync false
         }
         pendingConferenceInvitesByChannel.remove(channelId)
+        cancelledConferenceJoinByChannel.remove(channelId)
         true
     }
 
@@ -4445,12 +4514,48 @@ class TalkbackCoordinator(
         rejoin: Boolean,
         allMembers: List<EndpointAddress>,
         payloadBase: GroupSessionPayload,
+        allowProvisionRetry: Boolean = true,
         onResult: (InviteDispatchSendResult) -> Unit
     ) {
         val moduleId = remote.moduleId.value
         val existingEngine = meshEngineForSession(session, moduleId)
-        if (existingEngine != null && rejoin && !qosMonitor.isConferenceConnected(moduleId)) {
+        val releasedExistingForRejoin =
+            existingEngine != null && rejoin && !qosMonitor.isConferenceConnected(moduleId)
+        if (releasedExistingForRejoin) {
             releasePeerMediaOnly(session, moduleId)
+            if (allowProvisionRetry) {
+                log(
+                    "[${session.traceId}] Conference rejoin released stale engine for $moduleId; " +
+                        "deferring invite provision until teardown completes"
+                )
+                scheduler.schedule(
+                    {
+                        runOnCoordinator {
+                            if (sessions[session.id] !== session) {
+                                onResult(InviteDispatchSendResult.Failed(InviteDispatchError.SDP_BUILD_FAILED))
+                                return@runOnCoordinator
+                            }
+                            if (meshEngineForSession(session, moduleId) != null) {
+                                return@runOnCoordinator
+                            }
+                            beginConferenceInviteWhenEngineReady(
+                                session = session,
+                                channelId = channelId,
+                                sessionId = sessionId,
+                                remote = remote,
+                                rejoin = rejoin,
+                                allMembers = allMembers,
+                                payloadBase = payloadBase,
+                                allowProvisionRetry = false,
+                                onResult = onResult
+                            )
+                        }
+                    },
+                    350L,
+                    TimeUnit.MILLISECONDS
+                )
+                return
+            }
         }
         val engineNow = meshEngineForSession(session, moduleId)
         val signalingRetry = engineNow != null
@@ -4530,10 +4635,15 @@ class TalkbackCoordinator(
         remote: EndpointAddress,
         rejoin: Boolean
     ): InviteDispatchSendResult? {
-        if (meetingStartDeclaration(channelId)?.isFrozen == false) {
-            when (channelGovernance.canStart(Operation.MEETING_INVITE, channelId)) {
-                is GateDecision.Blocked ->
+        if (!rejoin && meetingStartDeclaration(channelId)?.isFrozen == false) {
+            when (val gate = channelGovernance.canStart(Operation.MEETING_INVITE, channelId)) {
+                is GateDecision.Blocked -> {
+                    log(
+                        "CONFERENCE_INVITE_PRECHECK_GATE blocked ch=$channelId peer=${remote.moduleId.value} " +
+                            "primary=${gate.primaryReason.code}"
+                    )
                     return InviteDispatchSendResult.Failed(InviteDispatchError.GATE_BLOCKED)
+                }
                 is GateDecision.Allow -> Unit
             }
         }
@@ -6290,6 +6400,121 @@ class TalkbackCoordinator(
         // Cleanup is admission-gated and must not block the call thread behind coordinator work.
         runOnCoordinator {
             leaveConferenceCleanup(sessionId, expectedAdmissionId, reason, caller)
+        }
+    }
+
+    /**
+     * Abort an in-progress participant conference join/rejoin cleanly without requiring an
+     * established control snapshot. Preserves the active meeting hint so the user can Tap to Join
+     * again, while guarding against late invites from the cancelled attempt.
+     */
+    fun cancelConferenceJoin(
+        channelId: String,
+        sessionId: String? = null,
+        reason: String = "USER_CANCEL_JOIN",
+        caller: String = "UNKNOWN",
+    ) {
+        runOnCoordinatorSync {
+            val cancelAttemptId = conferenceJoinAttemptSeq.getAndIncrement()
+            val priorPending = pendingRejoinByChannel.remove(channelId)
+            priorPending?.timeoutFuture?.cancel(false)
+            conferenceRejoinStartedAtByChannel.remove(channelId)
+            hostRejoinAttemptByChannel.remove(channelId)
+            cancelHostRejoinRetry(channelId)
+
+            val activeSession = sessionId?.takeIf { it.isNotBlank() }?.let { sessions[it] }
+                ?.takeIf { it.type == SessionType.CONFERENCE && (it.channelId == null || it.channelId == channelId) }
+                ?: sessions.values.firstOrNull {
+                    it.channelId == channelId && it.type == SessionType.CONFERENCE
+                }
+
+            if (activeSession != null && activeSession.initiatorModuleId == localModuleId) {
+                log("[${activeSession.traceId}] Host cancel during connecting: ending conference for all caller=$caller")
+                hangupInternal(activeSession.id)
+                return@runOnCoordinatorSync
+            }
+
+            var guardSessionId: String? = sessionId?.takeIf { it.isNotBlank() }
+                ?: priorPending?.hostSessionId?.takeIf { it.isNotBlank() }
+            var guardHostModuleId: String? = lastRejoinableConferenceByChannel[channelId]?.hostModuleId
+
+            if (activeSession != null) {
+                val sid = activeSession.id
+                guardSessionId = sid
+                val hostModuleId = activeSession.initiatorModuleId?.value
+                if (!hostModuleId.isNullOrBlank() && hostModuleId != localModuleId.value) {
+                    guardHostModuleId = hostModuleId
+                    val hostKey = activeSession.groupMembers
+                        .firstOrNull { it.moduleId.value == hostModuleId }
+                        ?.key
+                        ?: "$hostModuleId-E01"
+                    recordActiveConferenceHint(
+                        channelId = channelId,
+                        hostSessionId = sid,
+                        hostModuleId = hostModuleId,
+                        hostKey = hostKey,
+                        membershipEpoch = activeSession.rosterEpoch,
+                    )
+                }
+                val abortPeerIds = buildSet {
+                    addAll(activeSession.remotePeersByModule.keys)
+                    activeSession.groupMembers
+                        .map { it.moduleId.value }
+                        .filter { it != localModuleId.value }
+                        .forEach { add(it) }
+                }.toList()
+                if (abortPeerIds.isNotEmpty()) {
+                    mediaRegistry.abortPendingNegotiation(abortPeerIds)
+                }
+                val snapshot = conferenceControlSnapshots.remove(sid)
+                if (snapshot != null && snapshot.localAdmissionId > 0L) {
+                    dispatchConferenceControlLeaveFromSnapshot(snapshot, reason, caller)
+                    clearConferenceLeaveSignal(sid, snapshot.localAdmissionId)
+                }
+                val removed = removeConferenceSessionAudited(sid, caller) ?: activeSession
+                pendingIceBySession.remove(sid)
+                pendingGroupJoinsBySession.remove(sid)
+                conferenceReconnectStartedAtBySession.remove(sid)
+                conferenceAcceptBindDrainStarted.remove(sid)
+                removed.remote?.moduleId?.value?.let { reDialByRemoteModule.remove(it) }
+                removed.remotePeersByModule.keys.forEach { reDialByRemoteModule.remove(it) }
+                releaseSessionMedia(removed)
+                removed.ptt.onEvent(PttEvent.RemoteHangup)
+                log("[${removed.traceId}] Cancelled conference join ch=$channelId reason=$reason caller=$caller")
+            }
+
+            val pendingInvite = pendingConferenceInvitesByChannel.remove(channelId)
+            if (pendingInvite != null) {
+                val inviteHostId = pendingInvite.signal.from.moduleId.value
+                if (inviteHostId != localModuleId.value) {
+                    guardSessionId = guardSessionId ?: pendingInvite.signal.sessionId
+                    guardHostModuleId = guardHostModuleId ?: inviteHostId
+                    val invitePayload = GroupSessionPayload.decode(pendingInvite.signal.payload)
+                    recordActiveConferenceHint(
+                        channelId = channelId,
+                        hostSessionId = pendingInvite.signal.sessionId,
+                        hostModuleId = inviteHostId,
+                        hostKey = pendingInvite.signal.from.key,
+                        membershipEpoch = invitePayload?.rosterEpoch ?: 0L,
+                    )
+                }
+            }
+
+            if (guardSessionId == null) {
+                guardSessionId = lastRejoinableConferenceByChannel[channelId]?.hostSessionId
+            }
+            cancelledConferenceJoinByChannel[channelId] = CancelledConferenceJoinGuard(
+                cancelledSessionId = guardSessionId,
+                hostModuleId = guardHostModuleId,
+                attemptId = cancelAttemptId,
+                cancelledAtMs = System.currentTimeMillis(),
+            )
+            releaseChannelModeIfIdle(channelId)
+            log(
+                "CONFERENCE_JOIN_CANCELLED ch=$channelId session=${guardSessionId ?: "unknown"} " +
+                    "host=${guardHostModuleId ?: "unknown"} attempt=$cancelAttemptId " +
+                    "reason=$reason caller=$caller"
+            )
         }
     }
 
@@ -11070,6 +11295,7 @@ class TalkbackCoordinator(
                 onGroupConvergenceBoundary(it)
             }
         assertCanonicalConsistencyFromHello(payload)
+        reconcileRejoinableConferenceFromHello(payload, now)
         recordAuthorityDigestFromHello(payload)
         recordAuthorityFloorSnapshotFromHello(payload)
         maybeRequestGroupResyncFromHello(payload)
@@ -11254,10 +11480,24 @@ class TalkbackCoordinator(
                     .map { it.key }
                     .toMutableSet()
                 pendingRejoinByChannel.entries
-                    .filter { it.value == hostSessionId }
+                    .filter { it.value.hostSessionId == hostSessionId }
                     .forEach { channelIds.add(it.key) }
+                cancelledConferenceJoinByChannel.entries
+                    .filter { it.value.cancelledSessionId == hostSessionId }
+                    .forEach { cancelledConferenceJoinByChannel.remove(it.key) }
                 channelIds.forEach { channelId ->
                     releaseConferenceRuntimeAfterRemoteTermination(channelId, "remote_meeting_ended")
+                }
+                if (channelIds.isEmpty()) {
+                    // Empty-sessionId USER_REJOIN got MEETING_ENDED: stop spinner without touching unrelated hints.
+                    pendingRejoinByChannel.entries
+                        .filter { it.value.hostSessionId == null }
+                        .map { it.key }
+                        .toList()
+                        .forEach { ch ->
+                            pendingRejoinByChannel.remove(ch)?.timeoutFuture?.cancel(false)
+                            conferenceRejoinStartedAtByChannel.remove(ch)
+                        }
                 }
                 log("Conference terminated remotely session=$hostSessionId channels=${channelIds.joinToString()}")
             } else {
@@ -11421,12 +11661,39 @@ class TalkbackCoordinator(
     }
 
     private fun isIncomingConferenceRejoinInvite(signal: SignalEnvelope, channelId: String): Boolean {
-        if (pendingRejoinByChannel[channelId] != null) return true
-        GroupSessionPayload.decode(signal.payload)?.rejoin?.let { if (it) return true }
-        val hint = lastRejoinableConferenceByChannel[channelId] ?: return false
-        if (hint.isExpired(ttlMs = config.rejoinableConferenceTtlMs)) return false
-        return signal.from.moduleId.value == hint.hostModuleId &&
-            signal.sessionId == hint.hostSessionId
+        val pending = pendingRejoinByChannel[channelId] ?: return false
+        if (System.currentTimeMillis() - pending.startedAtMs >= config.conferenceReconnectTimeoutMs) {
+            pending.timeoutFuture?.cancel(false)
+            pendingRejoinByChannel.remove(channelId, pending)
+            conferenceRejoinStartedAtByChannel.remove(channelId)
+            return false
+        }
+        return pending.hostSessionId == null || pending.hostSessionId == signal.sessionId
+    }
+
+    /**
+     * Record a known active conference on [channelId] so the participant UI can offer Tap to Join
+     * even if the device was never fully accepted into the session. Never sets [pendingRejoinByChannel].
+     */
+    private fun recordActiveConferenceHint(
+        channelId: String,
+        hostSessionId: String,
+        hostModuleId: String,
+        hostKey: String,
+        membershipEpoch: Long = 0L,
+    ) {
+        if (hostModuleId.isBlank() || hostModuleId == localModuleId.value) return
+        val existing = lastRejoinableConferenceByChannel[channelId]
+        val resolvedSessionId = hostSessionId.ifBlank { existing?.hostSessionId.orEmpty() }
+        val resolvedEpoch = maxOf(membershipEpoch, existing?.membershipEpoch ?: 0L)
+        lastRejoinableConferenceByChannel[channelId] = RejoinableConferenceRecord(
+            channelId = channelId,
+            hostSessionId = resolvedSessionId,
+            hostModuleId = hostModuleId,
+            hostKey = hostKey.ifBlank { "$hostModuleId-E01" },
+            leftAtMs = System.currentTimeMillis(),
+            membershipEpoch = resolvedEpoch,
+        )
     }
 
     /**
@@ -11453,16 +11720,13 @@ class TalkbackCoordinator(
             .firstOrNull { it.moduleId.value == hostModuleId }
             ?.key
             ?: "$hostModuleId-E01"
-        val record = RejoinableConferenceRecord(
+        recordActiveConferenceHint(
             channelId = channelId,
             hostSessionId = session.id,
             hostModuleId = hostModuleId,
             hostKey = hostKey,
-            leftAtMs = System.currentTimeMillis(),
-            membershipEpoch = session.rosterEpoch
+            membershipEpoch = session.rosterEpoch,
         )
-        lastRejoinableConferenceByChannel[channelId] = record
-        pendingRejoinByChannel[channelId] = session.id
         log("[${session.traceId}] Conference rejoin memory saved ch=$channelId host=$hostModuleId")
     }
 
@@ -11470,7 +11734,8 @@ class TalkbackCoordinator(
         val hadHints = lastRejoinableConferenceByChannel.containsKey(channelId) ||
             pendingRejoinByChannel.containsKey(channelId)
         lastRejoinableConferenceByChannel.remove(channelId)
-        pendingRejoinByChannel.remove(channelId)
+        pendingRejoinByChannel.remove(channelId)?.timeoutFuture?.cancel(false)
+        cancelledConferenceJoinByChannel.remove(channelId)
         conferenceRejoinStartedAtByChannel.remove(channelId)
         cancelHostRejoinRetry(channelId)
         if (hadHints) {
@@ -11488,9 +11753,46 @@ class TalkbackCoordinator(
         lastRejoinableConferenceByChannel[channelId]?.takeIf { it.hostSessionId == sessionId }?.let {
             clearConferenceRejoinState(channelId)
         }
-        if (pendingRejoinByChannel[channelId] == sessionId) {
+        if (pendingRejoinByChannel[channelId]?.hostSessionId == sessionId) {
             clearConferenceRejoinState(channelId)
         }
+        if (cancelledConferenceJoinByChannel[channelId]?.cancelledSessionId == sessionId) {
+            cancelledConferenceJoinByChannel.remove(channelId)
+        }
+    }
+
+    private fun registerPendingConferenceRejoinAttempt(
+        channelId: String,
+        hostSessionId: String,
+    ): Long {
+        val attemptId = conferenceJoinAttemptSeq.getAndIncrement()
+        val nowMs = System.currentTimeMillis()
+        pendingRejoinByChannel.remove(channelId)?.timeoutFuture?.cancel(false)
+        cancelledConferenceJoinByChannel.remove(channelId)
+        val timeoutFuture = runCatching {
+            scheduler.schedule(
+                {
+                    runOnCoordinator {
+                        val current = pendingRejoinByChannel[channelId]
+                        if (current != null && current.attemptId == attemptId) {
+                            pendingRejoinByChannel.remove(channelId, current)
+                            conferenceRejoinStartedAtByChannel.remove(channelId)
+                            log("Conference rejoin attempt timed out ch=$channelId attempt=$attemptId")
+                        }
+                    }
+                },
+                config.conferenceReconnectTimeoutMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }.getOrNull()
+        pendingRejoinByChannel[channelId] = PendingConferenceRejoin(
+            hostSessionId = hostSessionId.takeIf { it.isNotBlank() },
+            attemptId = attemptId,
+            startedAtMs = nowMs,
+            timeoutFuture = timeoutFuture,
+        )
+        conferenceRejoinStartedAtByChannel[channelId] = nowMs
+        return attemptId
     }
 
     /** Conference rejoin intent (joinMeeting / host retry). WM-R2: must not read Edge Recovery state. */
@@ -11499,20 +11801,34 @@ class TalkbackCoordinator(
         authority: EndpointAddress,
         hostSessionId: String
     ): Boolean {
-        val hostSessionLive = sessions[hostSessionId]?.let {
+        val hostSessionLive = hostSessionId.isNotBlank() && sessions[hostSessionId]?.let {
             it.channelId == channelId && it.type == SessionType.CONFERENCE
         } == true
-        val hintValid = lastRejoinableConferenceByChannel[channelId]?.let {
-            it.hostSessionId == hostSessionId && !it.isExpired(ttlMs = config.rejoinableConferenceTtlMs)
+        val activeHint = lastRejoinableConferenceByChannel[channelId]
+            ?.takeUnless {
+                it.isExpired(ttlMs = config.rejoinableConferenceTtlMs) ||
+                    isRejoinableConferenceHostStale(it)
+            }
+        val hintValid = activeHint != null &&
+            activeHint.hostModuleId == authority.moduleId.value &&
+            (hostSessionId.isBlank() || activeHint.hostSessionId == hostSessionId)
+        val pendingInviteValid = pendingConferenceInvitesByChannel[channelId]?.let { pending ->
+            pending.signal.from.moduleId.value == authority.moduleId.value &&
+                (hostSessionId.isBlank() || pending.signal.sessionId == hostSessionId)
         } == true
-        if (!hostSessionLive && !hintValid) {
+        if (!hostSessionLive && !hintValid && !pendingInviteValid) {
             log("Conference rejoin skipped: no live host session or rejoin hint ch=$channelId session=$hostSessionId")
             return false
+        }
+        val effectiveHostSessionId = hostSessionId.ifBlank {
+            activeHint?.hostSessionId
+                ?: pendingConferenceInvitesByChannel[channelId]?.signal?.sessionId
+                ?: ""
         }
         return dispatchConferenceRejoinSignal(
             channelId,
             authority,
-            hostSessionId,
+            effectiveHostSessionId,
             intent = ConferenceJoinIntent.USER_REJOIN
         )
     }
@@ -11665,12 +11981,9 @@ class TalkbackCoordinator(
                 "attempt=${lineage?.attemptId ?: 0L} obligationGen=${lineage?.obligationGeneration ?: 0L} " +
                 reachability.formatProbeFields()
         )
-        if (hostSessionId.isNotBlank()) {
-            pendingRejoinByChannel[channelId] = hostSessionId
-        }
+        registerPendingConferenceRejoinAttempt(channelId, hostSessionId)
         hostRejoinAttemptByChannel.remove(channelId)
         cancelHostRejoinRetry(channelId)
-        conferenceRejoinStartedAtByChannel[channelId] = System.currentTimeMillis()
         sessions.values
             .filter { it.channelId == channelId && it.type == SessionType.CONFERENCE }
             .forEach { conferenceReconnectStartedAtBySession[it.id] = System.currentTimeMillis() }
@@ -11716,13 +12029,19 @@ class TalkbackCoordinator(
             hostSessionId.ifBlank { UUID.randomUUID().toString() },
             payload
         )
-        sendSignal(peer, envelope)
-        if (hostSessionId.isNotBlank()) {
-            pendingRejoinByChannel[channelId] = hostSessionId
+        val submitted = runCatching {
+            signalingChannel.sendReportingSubmission(peer, envelope)
+        }.getOrElse { err ->
+            log("Conference rejoin send failed ch=$channelId to=$authorityId err=${err.message}")
+            false
         }
+        if (!submitted) {
+            log("Conference rejoin send failed ch=$channelId to=$authorityId err=sendto_failed")
+            return false
+        }
+        val attemptId = registerPendingConferenceRejoinAttempt(channelId, hostSessionId)
         hostRejoinAttemptByChannel.remove(channelId)
         cancelHostRejoinRetry(channelId)
-        conferenceRejoinStartedAtByChannel[channelId] = System.currentTimeMillis()
         sessions.values
             .filter { it.channelId == channelId && it.type == SessionType.CONFERENCE }
             .forEach { conferenceReconnectStartedAtBySession[it.id] = System.currentTimeMillis() }
@@ -11735,7 +12054,7 @@ class TalkbackCoordinator(
         log(
             "$label requested by ${local.moduleId.value} -> authority " +
                 "${authority.moduleId.value} session=$hostSessionId ch=$channelId " +
-                "epoch=$membershipEpoch endpoint=${local.endpointId.value}"
+                "epoch=$membershipEpoch attempt=$attemptId endpoint=${local.endpointId.value}"
         )
         return true
     }
@@ -11983,6 +12302,17 @@ class TalkbackCoordinator(
         )
     }
 
+    private fun isTrustedChannelMemberForUserRejoin(
+        hostConference: TalkbackSession,
+        channelId: String,
+        moduleId: String,
+    ): Boolean {
+        if (moduleId == localModuleId.value) return false
+        if (channelManager.members(channelId).any { it.value == moduleId }) return true
+        if (moduleId in hostConference.pendingInviteeEndpoints) return true
+        return false
+    }
+
     private fun handleMembershipConferenceRejoin(
         signal: SignalEnvelope,
         fromPeer: PeerTarget,
@@ -11992,13 +12322,18 @@ class TalkbackCoordinator(
         val channelId = payload.channelId
         rememberSignalPeer(rejoinerId, fromPeer)
 
-        val hostConference = when {
-            payload.hostSessionId.isNotBlank() -> sessions[payload.hostSessionId]
-            else -> null
-        } ?: sessions.values.firstOrNull {
-            it.channelId == channelId &&
-                it.type == SessionType.CONFERENCE &&
-                it.initiatorModuleId == localModuleId
+        val hostConference = if (payload.hostSessionId.isNotBlank()) {
+            sessions[payload.hostSessionId]?.takeIf {
+                it.channelId == channelId &&
+                    it.type == SessionType.CONFERENCE &&
+                    it.initiatorModuleId == localModuleId
+            }
+        } else {
+            sessions.values.firstOrNull {
+                it.channelId == channelId &&
+                    it.type == SessionType.CONFERENCE &&
+                    it.initiatorModuleId == localModuleId
+            }
         }
         if (hostConference == null) {
             log("Conference rejoin ignored: no host session on $channelId from $rejoinerId")
@@ -12022,7 +12357,10 @@ class TalkbackCoordinator(
         val wasMember = rejoinerId in leftKeys ||
             rejoinerId in conferenceMemberRemoteIds(hostConference) ||
             hostConference.memberModules.any { it.value == rejoinerId }
-        if (!wasMember) {
+        val trustedChannelMember =
+            payload.intent == ConferenceJoinIntent.USER_REJOIN &&
+                isTrustedChannelMemberForUserRejoin(hostConference, channelId, rejoinerId)
+        if (!wasMember && !trustedChannelMember) {
             log("[${hostConference.traceId}] Conference rejoin denied: $rejoinerId was not a prior member")
             return
         }
@@ -12239,6 +12577,40 @@ class TalkbackCoordinator(
                 )
                 return
             }
+        }
+
+        if (sessionType == SessionType.CONFERENCE) {
+            val hostModuleId = payload.initiatorModuleId.ifBlank { caller.moduleId.value }
+            val hostKey = members.firstOrNull { it.moduleId.value == hostModuleId }?.key
+                ?: caller.key
+            val cancelGuard = cancelledConferenceJoinByChannel[channelId]
+            if (cancelGuard != null && pendingRejoinByChannel[channelId] == null) {
+                val matchesCancelled = cancelGuard.cancelledSessionId == null ||
+                    cancelGuard.cancelledSessionId == signal.sessionId
+                if (matchesCancelled) {
+                    recordActiveConferenceHint(
+                        channelId = channelId,
+                        hostSessionId = signal.sessionId,
+                        hostModuleId = hostModuleId,
+                        hostKey = hostKey,
+                        membershipEpoch = payload.rosterEpoch,
+                    )
+                    log(
+                        "Conference late invite suppressed after cancel ch=$channelId " +
+                            "session=${signal.sessionId} from=${caller.moduleId.value} " +
+                            "attempt=${cancelGuard.attemptId}"
+                    )
+                    return
+                }
+                cancelledConferenceJoinByChannel.remove(channelId)
+            }
+            recordActiveConferenceHint(
+                channelId = channelId,
+                hostSessionId = signal.sessionId,
+                hostModuleId = hostModuleId,
+                hostKey = hostKey,
+                membershipEpoch = payload.rosterEpoch,
+            )
         }
 
         if (!prepareForGroupInvite(signal, channelId, caller.moduleId.value)) {
@@ -19513,6 +19885,8 @@ class TalkbackCoordinator(
             primaryModuleId = anchorSession?.anchorModuleId?.value,
             backupModuleId = anchorSession?.backupAnchorModuleId?.value,
             channelId = digestSession?.channelId,
+            membershipSessionId = digestSession?.id,
+            membershipSessionType = digestSession?.type?.name,
             rosterEpoch = digest?.rosterEpoch ?: 0L,
             meshGeneration = digest?.meshGeneration ?: 0L,
             memberHash = digest?.memberHash ?: 0,
