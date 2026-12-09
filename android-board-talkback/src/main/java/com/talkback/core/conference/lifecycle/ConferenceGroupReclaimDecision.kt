@@ -3,8 +3,13 @@ package com.talkback.core.conference.lifecycle
 /**
  * GROUP reclaim vs live CONFERENCE ownership (A7-A).
  *
- * [accepted] only protects the *current* session identity. A stale object that is no
+ * [Snapshot.accepted] only protects the *current* session identity. A stale object that is no
  * longer the live map entry is not establishing and may be reclaimed.
+ *
+ * Host ICE is module-scoped QoS. DISCONNECTED is often the previous PC and stays until the
+ * new conference PC reports ICE; media-lifecycle NEW does not update that snapshot.
+ * An admitted live session (accepted, or an establishing invite before accepted is set)
+ * must not be reclaimed on DISCONNECTED. CLOSED and FAILED still end the establish window.
  */
 object ConferenceGroupReclaimDecision {
     data class Snapshot(
@@ -38,7 +43,7 @@ object ConferenceGroupReclaimDecision {
         if (snapshot.isHostOwned) return false
         if (!snapshot.accepted && !snapshot.hasEstablishingInvite) return false
         return when (snapshot.hostIceState?.uppercase()) {
-            "CLOSED", "FAILED", "DISCONNECTED" -> false
+            "CLOSED", "FAILED" -> false
             else -> true
         }
     }

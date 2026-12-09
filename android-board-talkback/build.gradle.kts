@@ -358,6 +358,14 @@ android {
                     "com/talkback/core/conference/lifecycle/ConferenceInboundHangupDecisionTest.kt",
                     "com/talkback/governance/transition/MeetingStartTerminalHandoffDeskTest.kt",
                 ),
+            "conferenceAdmitReclaimDeskOnly" to
+                listOf(
+                    "com/talkback/core/conference/lifecycle/ConferenceGroupReclaimDecisionTest.kt",
+                    "com/talkback/app/ConferenceAdmitWindowGroupReclaimDeskTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "presenceStarDeskOnly" to
                 listOf(
                     "com/talkback/core/session/ConferencePresenceStarReadContractTest.kt",

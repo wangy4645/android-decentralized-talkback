@@ -2880,6 +2880,8 @@ class TalkbackCoordinator(
             return
         }
         if (sessions.values.any { it.channelId == channelId && it.type == SessionType.CONFERENCE }) {
+            // Any conference object preempts this tick. Zombie reclaim stays on
+            // endStaleConferenceBlockingGroup, which reconcile and mesh call already share.
             observeGroupRecovery(
                 "RECOVERY",
                 "EXEC_EXIT",
@@ -10137,6 +10139,37 @@ class TalkbackCoordinator(
             "${sessionTag(session)} Test pairwise mesh session seeded ch=$channelId " +
                 "members=$memberModuleIds meshCompleted=$meshCompletedPeerIds"
         )
+    }
+
+    /**
+     * Accept short window: session is in the map, pending invite is already cleared,
+     * and [TalkbackSession.accepted] is still false until the bind drain marks it.
+     * Host ICE is whatever the caller plants (field case: leftover DISCONNECTED).
+     */
+    internal fun testPlantConferenceReclaimFixture(
+        channelId: String,
+        sessionId: String,
+        hostModuleId: String,
+        accepted: Boolean,
+        establishingInvite: Boolean,
+        hostIceState: String
+    ) = runOnCoordinatorSync {
+        val local = localEndpointAddress() ?: return@runOnCoordinatorSync
+        val host = EndpointAddress(ModuleId(hostModuleId), EndpointId("E01"))
+        val session = TalkbackSession(sessionId, SessionType.CONFERENCE, local, channelId)
+        session.initiatorModuleId = ModuleId(hostModuleId)
+        session.floorAuthorityModuleId = ModuleId(hostModuleId)
+        session.remote = host
+        session.accepted = accepted
+        sessions[sessionId] = session
+        initConferenceParticipantState(session, listOf(local, host))
+        if (establishingInvite) {
+            conferenceParticipantManager.onInviteAccepted(sessionId, hostModuleId)
+        }
+        pendingConferenceInvitesByChannel.remove(channelId)
+        uiMeetingPreferredChannels.remove(channelId)
+        qosMonitor.updateIceState(MediaBearerScope.CONFERENCE, hostModuleId, hostIceState)
+        enterChannelMode(channelId, ChannelMode.CONFERENCE, hostModuleId)
     }
 
     internal fun testInjectMembershipSnapshotInvite(

@@ -59,6 +59,53 @@ class ConferenceGroupReclaimDecisionTest {
     }
 
     @Test
+    fun admitWindow_hostIceDisconnected_skipsReclaim() {
+        val snap = participant(
+            accepted = false,
+            hasEstablishingInvite = true,
+            hostIceState = "DISCONNECTED",
+            operational = false
+        )
+        assertTrue(ConferenceGroupReclaimDecision.isEstablishing(snap))
+        assertEquals(Verdict.SKIP_ESTABLISHING, ConferenceGroupReclaimDecision.verdict(snap))
+    }
+
+    @Test
+    fun acceptedInvitee_hostIceDisconnected_notOperational_skipsReclaim() {
+        val snap = participant(
+            accepted = true,
+            hasEstablishingInvite = false,
+            hostIceState = "DISCONNECTED",
+            operational = false
+        )
+        assertTrue(ConferenceGroupReclaimDecision.isEstablishing(snap))
+        assertEquals(Verdict.SKIP_ESTABLISHING, ConferenceGroupReclaimDecision.verdict(snap))
+    }
+
+    @Test
+    fun unacceptedWithoutInvite_hostIceDisconnected_reclaim() {
+        val snap = participant(
+            accepted = false,
+            hasEstablishingInvite = false,
+            hostIceState = "DISCONNECTED"
+        )
+        assertFalse(ConferenceGroupReclaimDecision.isEstablishing(snap))
+        assertEquals(Verdict.RECLAIM, ConferenceGroupReclaimDecision.verdict(snap))
+    }
+
+    @Test
+    fun establishingInvite_hostIceFailed_stillZombieReclaim() {
+        val snap = participant(
+            accepted = false,
+            hasEstablishingInvite = true,
+            hostIceState = "FAILED",
+            operational = false
+        )
+        assertFalse(ConferenceGroupReclaimDecision.isEstablishing(snap))
+        assertEquals(Verdict.RECLAIM, ConferenceGroupReclaimDecision.verdict(snap))
+    }
+
+    @Test
     fun unacceptedWithoutInvite_reclaim() {
         val snap = participant(accepted = false, hasEstablishingInvite = false, hostIceState = null)
         assertEquals(Verdict.RECLAIM, ConferenceGroupReclaimDecision.verdict(snap))

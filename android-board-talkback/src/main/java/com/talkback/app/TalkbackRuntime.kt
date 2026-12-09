@@ -772,6 +772,24 @@ class TalkbackRuntime(
     internal fun conferenceMediaGeneration(remoteModuleId: String): Long? =
         coordinator.conferenceMediaGeneration(remoteModuleId)
 
+    internal fun testPlantConferenceReclaimFixture(
+        channelId: String,
+        sessionId: String,
+        hostModuleId: String,
+        accepted: Boolean,
+        establishingInvite: Boolean,
+        hostIceState: String
+    ) {
+        coordinator.testPlantConferenceReclaimFixture(
+            channelId = channelId,
+            sessionId = sessionId,
+            hostModuleId = hostModuleId,
+            accepted = accepted,
+            establishingInvite = establishingInvite,
+            hostIceState = hostIceState
+        )
+    }
+
     internal fun testInjectGroupInvite(
         callerModuleId: String,
         channelId: String,
