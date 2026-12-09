@@ -8,6 +8,8 @@ import com.talkback.core.model.ModuleId
 import com.talkback.core.model.SignalEnvelope
 import com.talkback.core.model.SignalType
 import com.talkback.core.security.SignalSecurity
+import com.talkback.core.session.ChannelMode
+import com.talkback.core.session.ConferenceRuntimePhase
 import com.talkback.core.session.SessionType
 import com.talkback.core.signaling.InMemorySignalingHub
 import com.talkback.core.signaling.PeerTarget
@@ -148,6 +150,538 @@ class ConferenceCancelRejoinTest {
         assertTrue(conferenceSessions(nodeM03).any { it.sessionId == hostSessionId })
         assertFalse(nodeM03.runtime.isConferenceRejoinInProgress(channelId))
     }
+
+    @Test
+    fun cancelWhileWaitingForEngine_secondJoinCompletesSameMeetingDespiteLateCallback() {
+        val channelId = "CH-CANCEL-ENGINE-WAIT"
+        nodeM03.runtime.setAutoAcceptConferenceInvites(false)
+        nodeM03.runtime.testHoldConferenceAcceptEngine(true)
+
+        val hostSessionId = requireNotNull(
+            nodeM01.runtime.conferenceCall(
+                nodeM01.localEndpoint,
+                listOf(
+                    EndpointAddress(m02, EndpointId("E01")),
+                    EndpointAddress(m03, EndpointId("E01")),
+                ),
+                channelId,
+            )
+        )
+        assertTrue(
+            nodeM03.waitForLog { it.contains("Conference invite pending user confirmation") }
+        )
+        assertTrue(nodeM03.runtime.acceptPendingConferenceInvite(channelId))
+        assertTrue(
+            "First accept must stop on the engine callback",
+            waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 1 },
+        )
+        assertTrue(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertEquals(ConferenceRuntimePhase.IDLE, conferencePhase(nodeM03, hostSessionId))
+        assertFalse(
+            nodeM03.hasLog { it.contains("Conference invite accepted ch=$channelId") }
+        )
+
+        val cancelMark = synchronized(nodeM03.logs) { nodeM03.logs.size }
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertTrue(
+            nodeM03.waitForLogSince(cancelMark) {
+                it.contains("CONFERENCE_JOIN_CANCEL_BEFORE_ACCEPT") &&
+                    it.contains(hostSessionId)
+            }
+        )
+        assertFalse(
+            "Cancelling an unaccepted join must not announce member leave",
+            nodeM03.hasLog { it.contains("GROUP_LEAVE_REQUESTED session=$hostSessionId") },
+        )
+        assertFalse(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+        val hint = nodeM03.runtime.rejoinableConference(channelId)
+        assertEquals(hostSessionId, hint?.hostSessionId)
+        assertFalse(nodeM03.runtime.isConferenceRejoinInProgress(channelId))
+
+        val sent = nodeM03.runtime.sendConferenceRejoin(
+            channelId = channelId,
+            authority = nodeM01.localEndpoint,
+            hostSessionId = hostSessionId,
+        )
+        assertTrue(sent)
+        assertTrue(
+            "Host must re-invite the same meeting into a new local accept attempt",
+            waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 2 },
+        )
+        assertTrue(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertEquals(ConferenceRuntimePhase.IDLE, conferencePhase(nodeM03, hostSessionId))
+
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceAcceptEngine())
+        assertEquals(
+            "Late engine callback from the cancelled attempt must not accept the new attempt",
+            ConferenceRuntimePhase.IDLE,
+            conferencePhase(nodeM03, hostSessionId),
+        )
+        assertFalse(
+            nodeM03.hasLog { it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") }
+        )
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+
+        val acceptMark = synchronized(nodeM03.logs) { nodeM03.logs.size }
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceAcceptEngine())
+        assertTrue(
+            nodeM03.waitForLogSince(acceptMark, timeoutMs = 8_000L) {
+                it.contains("Conference invite accepted ch=$channelId")
+            }
+        )
+        assertTrue(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertTrue(conferencePhase(nodeM03, hostSessionId) != ConferenceRuntimePhase.IDLE)
+        assertFalse(nodeM03.runtime.isConferenceRejoinInProgress(channelId))
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+        assertTrue(
+            nodeM03.hasLog {
+                it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") &&
+                    it.contains("result=SUCCESS")
+            }
+        )
+    }
+
+    @Test
+    fun secondJoinWhilePriorEngineReleaseInFlight_rejoinsSameMeetingWhenReleaseCompletes() {
+        val channelId = "CH-ACCEPT-DURING-RELEASE"
+        nodeM03.runtime.setAutoAcceptConferenceInvites(false)
+        nodeM03.runtime.testHoldConferenceAcceptEngine(true)
+        nodeM03.runtime.testHoldConferenceMediaRelease(true)
+
+        val hostSessionId = requireNotNull(
+            nodeM01.runtime.conferenceCall(
+                nodeM01.localEndpoint,
+                listOf(
+                    EndpointAddress(m02, EndpointId("E01")),
+                    EndpointAddress(m03, EndpointId("E01")),
+                ),
+                channelId,
+            )
+        )
+        assertTrue(
+            nodeM03.waitForLog { it.contains("Conference invite pending user confirmation") }
+        )
+        assertTrue(nodeM03.runtime.acceptPendingConferenceInvite(channelId))
+        assertTrue(waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 1 })
+
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertTrue(
+            "Cancel must leave the previous peer engine release unfinished",
+            waitUntil { nodeM03.runtime.testConferenceReleaseInFlight("M01") },
+        )
+
+        assertTrue(
+            nodeM03.runtime.sendConferenceRejoin(
+                channelId = channelId,
+                authority = nodeM01.localEndpoint,
+                hostSessionId = hostSessionId,
+            )
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testHasConferenceSession(hostSessionId) })
+        assertTrue(nodeM03.runtime.testConferenceReleaseInFlight("M01"))
+        assertEquals(ConferenceRuntimePhase.IDLE, conferencePhase(nodeM03, hostSessionId))
+        assertEquals(1, nodeM03.runtime.testHeldConferenceAcceptEngineCount())
+
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceMediaRelease())
+        assertTrue(
+            "Second accept must resume after the previous release completes",
+            waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 2 },
+        )
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceAcceptEngine())
+        assertEquals(ConferenceRuntimePhase.IDLE, conferencePhase(nodeM03, hostSessionId))
+
+        val readyMark = synchronized(nodeM03.logs) { nodeM03.logs.size }
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceAcceptEngine())
+        assertTrue(
+            nodeM03.waitForLogSince(readyMark, timeoutMs = 8_000L) {
+                it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") &&
+                    it.contains("result=SUCCESS")
+            }
+        )
+        assertTrue(
+            nodeM03.waitForLogSince(readyMark, timeoutMs = 8_000L) {
+                it.contains("Conference invite accepted ch=$channelId")
+            }
+        )
+        assertTrue(waitUntil {
+            val phase = conferencePhase(nodeM03, hostSessionId)
+            phase != null && phase != ConferenceRuntimePhase.IDLE
+        })
+        assertTrue(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+    }
+
+    @Test
+    fun watchdogThenLateReleaseSuccess_failsWaitingJoinOnce_andAllowsRetry() {
+        val channelId = "CH-WATCHDOG-LATE-RELEASE"
+        nodeM03.runtime.setAutoAcceptConferenceInvites(false)
+        nodeM03.runtime.testHoldConferenceAcceptEngine(true)
+        nodeM03.runtime.testHoldConferenceMediaRelease(true)
+
+        val hostSessionId = requireNotNull(
+            nodeM01.runtime.conferenceCall(
+                nodeM01.localEndpoint,
+                listOf(
+                    EndpointAddress(m02, EndpointId("E01")),
+                    EndpointAddress(m03, EndpointId("E01")),
+                ),
+                channelId,
+            )
+        )
+        assertTrue(
+            nodeM03.waitForLog { it.contains("Conference invite pending user confirmation") }
+        )
+        assertTrue(nodeM03.runtime.acceptPendingConferenceInvite(channelId))
+        assertTrue(waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 1 })
+
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testConferenceReleaseInFlight("M01") })
+        assertTrue(
+            nodeM03.runtime.sendConferenceRejoin(
+                channelId = channelId,
+                authority = nodeM01.localEndpoint,
+                hostSessionId = hostSessionId,
+            )
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testHasConferenceSession(hostSessionId) })
+        assertEquals(ChannelMode.CONFERENCE, nodeM03.runtime.channelMode(channelId))
+        assertEquals(1, nodeM03.runtime.testHeldConferenceAcceptEngineCount())
+
+        val failedMark = synchronized(nodeM03.logs) { nodeM03.logs.size }
+        assertTrue(nodeM03.runtime.testFireReleaseWatchdog("M01"))
+        assertTrue(
+            nodeM03.waitForLogSince(failedMark, timeoutMs = 8_000L) {
+                it.contains("CONFERENCE_ACCEPT_PROVISION_FAILED_BEFORE_ACCEPT") &&
+                    it.contains(hostSessionId) &&
+                    it.contains("hintKept=true")
+            }
+        )
+        assertFalse(nodeM03.runtime.isConferenceRejoinInProgress(channelId))
+        assertFalse(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertEquals(ChannelMode.IDLE, nodeM03.runtime.channelMode(channelId))
+        assertEquals(hostSessionId, nodeM03.runtime.rejoinableConference(channelId)?.hostSessionId)
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+        assertFalse(
+            nodeM03.hasLog {
+                it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") &&
+                    it.contains("result=SUCCESS")
+            }
+        )
+        assertFalse(
+            nodeM03.hasLog { it.contains("GROUP_LEAVE_REQUESTED session=$hostSessionId") }
+        )
+        assertEquals(1, nodeM03.runtime.testHeldConferenceAcceptEngineCount())
+
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceMediaRelease())
+        assertFalse(
+            "A late release success must not resume the join the watchdog already failed",
+            waitUntil(timeoutMs = 1_500L) {
+                nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 2
+            },
+        )
+        assertEquals(
+            1,
+            synchronized(nodeM03.logs) {
+                nodeM03.logs.count {
+                    it.contains("CONFERENCE_ACCEPT_PROVISION_FAILED_BEFORE_ACCEPT") &&
+                        it.contains(hostSessionId)
+                }
+            },
+        )
+        assertEquals(hostSessionId, nodeM03.runtime.rejoinableConference(channelId)?.hostSessionId)
+        assertFalse(nodeM03.runtime.isConferenceRejoinInProgress(channelId))
+
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceAcceptEngine())
+        assertFalse(
+            nodeM03.hasLog {
+                it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") &&
+                    it.contains("result=SUCCESS")
+            }
+        )
+
+        assertTrue(
+            nodeM03.runtime.sendConferenceRejoin(
+                channelId = channelId,
+                authority = nodeM01.localEndpoint,
+                hostSessionId = hostSessionId,
+            )
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 1 })
+        assertTrue(
+            nodeM03.hasLog {
+                it.contains("MEDIA_OWNERSHIP_RECOVERED") &&
+                    it.contains("reason=conference_accept_retry")
+            }
+        )
+        val retryMark = synchronized(nodeM03.logs) { nodeM03.logs.size }
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceAcceptEngine())
+        assertTrue(
+            nodeM03.waitForLogSince(retryMark, timeoutMs = 8_000L) {
+                it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") &&
+                    it.contains("result=SUCCESS")
+            }
+        )
+        assertTrue(waitUntil {
+            val phase = conferencePhase(nodeM03, hostSessionId)
+            phase != null && phase != ConferenceRuntimePhase.IDLE
+        })
+        assertTrue(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+        assertEquals(
+            1,
+            synchronized(nodeM03.logs) {
+                nodeM03.logs.count {
+                    it.contains("CONFERENCE_ACCEPT_PROVISION_FAILED_BEFORE_ACCEPT") &&
+                        it.contains(hostSessionId)
+                }
+            },
+        )
+    }
+
+    @Test
+    fun cancelAfterEligibilityBeforeEngineCreate_doesNotRegisterEngineOrAccept() {
+        val channelId = "CH-CANCEL-BEFORE-PROVISION"
+        nodeM03.runtime.setAutoAcceptConferenceInvites(false)
+        nodeM03.runtime.testHoldConferenceAcceptEngine(true)
+        nodeM03.runtime.testHoldConferenceMediaRelease(true)
+        nodeM03.runtime.testHoldDeferredContinuationProvision(true)
+
+        val hostSessionId = requireNotNull(
+            nodeM01.runtime.conferenceCall(
+                nodeM01.localEndpoint,
+                listOf(
+                    EndpointAddress(m02, EndpointId("E01")),
+                    EndpointAddress(m03, EndpointId("E01")),
+                ),
+                channelId,
+            )
+        )
+        assertTrue(
+            nodeM03.waitForLog { it.contains("Conference invite pending user confirmation") }
+        )
+        assertTrue(nodeM03.runtime.acceptPendingConferenceInvite(channelId))
+        assertTrue(waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 1 })
+
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testConferenceReleaseInFlight("M01") })
+        assertTrue(
+            nodeM03.runtime.sendConferenceRejoin(
+                channelId = channelId,
+                authority = nodeM01.localEndpoint,
+                hostSessionId = hostSessionId,
+            )
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testHasConferenceSession(hostSessionId) })
+
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceMediaRelease())
+        assertTrue(
+            "Eligibility must pass and park engine creation before cancel",
+            waitUntil { nodeM03.runtime.testHeldDeferredContinuationCount() >= 1 },
+        )
+        assertNull(nodeM03.runtime.testMeshEngineScope("M01"))
+        assertEquals(1, nodeM03.runtime.testHeldConferenceAcceptEngineCount())
+
+        nodeM03.runtime.testHoldConferenceMediaRelease(false)
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertTrue(nodeM03.runtime.testReleaseNextDeferredContinuation())
+        assertFalse(
+            waitUntil(timeoutMs = 1_500L) {
+                nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 2 ||
+                    nodeM03.runtime.testMeshEngineScope("M01") == "CONFERENCE"
+            },
+        )
+        assertNull(nodeM03.runtime.testMeshEngineScope("M01"))
+        assertFalse(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertEquals(hostSessionId, nodeM03.runtime.rejoinableConference(channelId)?.hostSessionId)
+        assertFalse(
+            nodeM03.hasLog {
+                it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") &&
+                    it.contains("result=SUCCESS")
+            }
+        )
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+    }
+
+    @Test
+    fun supersededAcceptTicket_doesNotRegisterEngineForQueuedCreate() {
+        val channelId = "CH-SUPERSEDED-ACCEPT-TICKET"
+        nodeM03.runtime.setAutoAcceptConferenceInvites(false)
+        nodeM03.runtime.testHoldConferenceAcceptEngine(true)
+        nodeM03.runtime.testHoldConferenceMediaRelease(true)
+        nodeM03.runtime.testHoldDeferredContinuationProvision(true)
+
+        val hostSessionId = requireNotNull(
+            nodeM01.runtime.conferenceCall(
+                nodeM01.localEndpoint,
+                listOf(
+                    EndpointAddress(m02, EndpointId("E01")),
+                    EndpointAddress(m03, EndpointId("E01")),
+                ),
+                channelId,
+            )
+        )
+        assertTrue(
+            nodeM03.waitForLog { it.contains("Conference invite pending user confirmation") }
+        )
+        assertTrue(nodeM03.runtime.acceptPendingConferenceInvite(channelId))
+        assertTrue(waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 1 })
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testConferenceReleaseInFlight("M01") })
+        assertTrue(
+            nodeM03.runtime.sendConferenceRejoin(
+                channelId = channelId,
+                authority = nodeM01.localEndpoint,
+                hostSessionId = hostSessionId,
+            )
+        )
+        assertTrue(waitUntil { nodeM03.runtime.testHasConferenceSession(hostSessionId) })
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceMediaRelease())
+        assertTrue(waitUntil { nodeM03.runtime.testHeldDeferredContinuationCount() >= 1 })
+        assertNull(nodeM03.runtime.testMeshEngineScope("M01"))
+
+        nodeM03.runtime.testHoldConferenceMediaRelease(false)
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertTrue(
+            nodeM03.runtime.sendConferenceRejoin(
+                channelId = channelId,
+                authority = nodeM01.localEndpoint,
+                hostSessionId = hostSessionId,
+            )
+        )
+        assertTrue(
+            "The third join must take its own ticket and engine before the second create runs",
+            waitUntil {
+                nodeM03.runtime.testHasConferenceSession(hostSessionId) &&
+                    nodeM03.runtime.testDeliveredEngineCount("M01") >= 2 &&
+                    nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 2
+            },
+        )
+        val delivered = nodeM03.runtime.testDeliveredEngineCount("M01")
+        val held = nodeM03.runtime.testHeldConferenceAcceptEngineCount()
+        assertTrue(nodeM03.runtime.testReleaseNextDeferredContinuation())
+        assertFalse(
+            "The second join's queued create must not register another engine",
+            waitUntil(timeoutMs = 1_500L) {
+                nodeM03.runtime.testDeliveredEngineCount("M01") > delivered ||
+                    nodeM03.runtime.testHeldConferenceAcceptEngineCount() > held
+            },
+        )
+        assertFalse(
+            nodeM03.hasLog {
+                it.contains("GROUP_ACCEPT_HANDOFF session=$hostSessionId") &&
+                    it.contains("result=SUCCESS")
+            }
+        )
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+    }
+
+    @Test
+    fun rejoinWaitTimeout_keepsSameMeetingHintAndAllowsAnotherJoin() {
+        val channelId = "CH-REJOIN-WAIT-BOUND"
+        nodeM03.runtime.setAutoAcceptConferenceInvites(false)
+        val hostSessionId = requireNotNull(
+            nodeM01.runtime.conferenceCall(
+                nodeM01.localEndpoint,
+                listOf(
+                    EndpointAddress(m02, EndpointId("E01")),
+                    EndpointAddress(m03, EndpointId("E01")),
+                ),
+                channelId,
+            )
+        )
+        assertTrue(
+            nodeM03.waitForLog { it.contains("Conference invite pending user confirmation") }
+        )
+        nodeM03.runtime.cancelConferenceJoin(
+            channelId = channelId,
+            sessionId = hostSessionId,
+            reason = "USER_CANCEL_JOIN",
+            caller = "test",
+        )
+        assertEquals(hostSessionId, nodeM03.runtime.rejoinableConference(channelId)?.hostSessionId)
+
+        nodeM01.runtime.testBlockPeerControlSignalingSync("M03", true)
+        val sent = nodeM03.runtime.sendConferenceRejoin(
+            channelId = channelId,
+            authority = nodeM01.localEndpoint,
+            hostSessionId = hostSessionId,
+        )
+        assertTrue(sent)
+        assertTrue(nodeM03.runtime.isConferenceRejoinInProgress(channelId))
+        assertTrue(nodeM03.runtime.testExpireConferenceRejoinWait(channelId))
+        assertFalse(nodeM03.runtime.isConferenceRejoinInProgress(channelId))
+        assertEquals(hostSessionId, nodeM03.runtime.rejoinableConference(channelId)?.hostSessionId)
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+
+        nodeM01.runtime.testBlockPeerControlSignalingSync("M03", false)
+        nodeM03.runtime.testHoldConferenceAcceptEngine(true)
+        val retried = nodeM03.runtime.sendConferenceRejoin(
+            channelId = channelId,
+            authority = nodeM01.localEndpoint,
+            hostSessionId = hostSessionId,
+        )
+        assertTrue(retried)
+        assertTrue(waitUntil { nodeM03.runtime.testHeldConferenceAcceptEngineCount() >= 1 })
+        assertTrue(nodeM03.runtime.testReleaseNextHeldConferenceAcceptEngine())
+        assertTrue(
+            nodeM03.waitForLog(timeoutMs = 8_000L) {
+                it.contains("Conference invite accepted ch=$channelId")
+            }
+        )
+        assertTrue(nodeM03.runtime.testHasConferenceSession(hostSessionId))
+        assertTrue(nodeM01.runtime.testHasConferenceSession(hostSessionId))
+    }
+
+    private fun waitUntil(timeoutMs: Long = 8_000L, condition: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return true
+            Thread.sleep(50)
+        }
+        return condition()
+    }
+
+    private fun conferencePhase(node: TestTalkbackNode, sessionId: String): ConferenceRuntimePhase? =
+        node.runtime.sessionSnapshots()
+            .firstOrNull { it.sessionId == sessionId }
+            ?.conferenceRuntimeState
+            ?.phase
 
     @Test
     fun leaveAndSendFailure_doNotPollutePendingRejoin() {

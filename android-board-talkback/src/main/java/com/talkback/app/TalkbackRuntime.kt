@@ -564,6 +564,10 @@ class TalkbackRuntime(
         runCatching { coordinator.testBlockPeerControlSignaling(moduleId, blocked) }
     }
 
+    internal fun testBlockPeerControlSignalingSync(moduleId: String, blocked: Boolean = true) {
+        coordinator.testBlockPeerControlSignalingSync(moduleId, blocked)
+    }
+
     internal fun testTriggerGroupMeshReconnect(sessionId: String, moduleId: String): Int =
         runCatching { coordinator.testTriggerGroupMeshReconnect(sessionId, moduleId) }.getOrDefault(0)
 
@@ -939,6 +943,48 @@ class TalkbackRuntime(
 
     internal fun testHasConferenceSession(sessionId: String): Boolean =
         coordinator.testHasConferenceSession(sessionId)
+
+    internal fun testHoldConferenceAcceptEngine(hold: Boolean) {
+        coordinator.testHoldConferenceAcceptEngine(hold)
+    }
+
+    internal fun testHoldConferenceMediaRelease(hold: Boolean) {
+        coordinator.testHoldConferenceMediaRelease(hold)
+    }
+
+    internal fun testReleaseNextHeldConferenceMediaRelease(): Boolean =
+        coordinator.testReleaseNextHeldConferenceMediaRelease()
+
+    internal fun testConferenceReleaseInFlight(moduleId: String): Boolean =
+        coordinator.testConferenceReleaseInFlight(moduleId)
+
+    internal fun testFireReleaseWatchdog(moduleId: String): Boolean =
+        coordinator.testFireReleaseWatchdog(moduleId)
+
+    internal fun testHoldDeferredContinuationProvision(hold: Boolean) {
+        coordinator.testHoldDeferredContinuationProvision(hold)
+    }
+
+    internal fun testHeldDeferredContinuationCount(): Int =
+        coordinator.testHeldDeferredContinuationCount()
+
+    internal fun testReleaseNextDeferredContinuation(): Boolean =
+        coordinator.testReleaseNextDeferredContinuation()
+
+    internal fun testMeshEngineScope(moduleId: String): String? =
+        coordinator.testMeshEngineScope(moduleId)
+
+    internal fun testDeliveredEngineCount(moduleId: String): Int =
+        coordinator.testDeliveredEngineCount(moduleId)
+
+    internal fun testHeldConferenceAcceptEngineCount(): Int =
+        coordinator.testHeldConferenceAcceptEngineCount()
+
+    internal fun testReleaseNextHeldConferenceAcceptEngine(): Boolean =
+        coordinator.testReleaseNextHeldConferenceAcceptEngine()
+
+    internal fun testExpireConferenceRejoinWait(channelId: String): Boolean =
+        coordinator.testExpireConferenceRejoinWait(channelId)
 
     internal fun testPreviewPairwiseMeshAdmissionActivation(
         sessionId: String,

@@ -5,7 +5,9 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * A0.7.4 — one-shot terminal latch for conference release transactions.
  */
-internal class ReleaseTransactionLatch {
+internal class ReleaseTransactionLatch(
+    val generation: Long,
+) {
     private enum class Terminal {
         RELEASED,
         FAILED

@@ -1,6 +1,7 @@
 package com.talkback.core.webrtc
 
 import android.content.Context
+import com.talkback.core.media.AcceptContinuationEligibility
 import com.talkback.core.media.CreateContinuationEligibility
 import com.talkback.core.media.EngineRequestIntent
 import com.talkback.core.media.MediaBarrierResult
@@ -51,6 +52,10 @@ class SessionMediaRegistry(
 
     fun installCreateContinuationEligibility(eligibility: CreateContinuationEligibility) {
         sessionManager.installCreateContinuationEligibility(eligibility)
+    }
+
+    fun installAcceptContinuationEligibility(eligibility: AcceptContinuationEligibility) {
+        sessionManager.installAcceptContinuationEligibility(eligibility)
     }
 
     fun registerHangupMediaBarrier(
@@ -113,6 +118,7 @@ class SessionMediaRegistry(
         onReady: (WebRtcAudioEngine) -> Unit,
         onFailed: (() -> Unit)? = null,
         intent: EngineRequestIntent = EngineRequestIntent.DEFAULT,
+        acceptTicket: Long? = null,
     ) {
         sessionManager.requestEngine(
             remoteModuleId,
@@ -121,8 +127,15 @@ class SessionMediaRegistry(
             onReady,
             onFailed,
             intent,
+            acceptTicket,
         )
     }
+
+    fun conferenceEntrySessionId(moduleId: String): String? =
+        sessionManager.conferenceEntrySessionId(moduleId)
+
+    fun recoverFailedConferenceOwnership(moduleId: String): Long? =
+        sessionManager.recoverFailedConferenceOwnership(moduleId)
 
     fun getConference(remoteModuleId: String): WebRtcAudioEngine? =
         sessionManager.getEngine(remoteModuleId)?.takeIf {

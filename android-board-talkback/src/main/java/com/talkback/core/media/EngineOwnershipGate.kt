@@ -22,7 +22,8 @@ class EngineOwnershipGate {
 
     private data class Record(
         var owner: Owner,
-        var state: State
+        var state: State,
+        var releaseGeneration: Long = 0L,
     )
 
     private val records = ConcurrentHashMap<String, Record>()
@@ -40,6 +41,23 @@ class EngineOwnershipGate {
         val record = records.getOrPut(moduleId) { Record(Owner.CONFERENCE_EDGE, State.IDLE) }
         record.owner = Owner.CONFERENCE_EDGE
         record.state = State.RELEASING
+    }
+
+    fun assignReleaseGeneration(moduleId: String, generation: Long) {
+        records[moduleId]?.releaseGeneration = generation
+    }
+
+    /**
+     * A0.7.4: a new join may retire a FAILED slot. A late callback of the failed release must not call this.
+     * Returns the generation that was retired, or null when the slot is not in FAILED.
+     */
+    fun recoverFailedForNewAttempt(moduleId: String): Long? {
+        val record = records[moduleId] ?: return null
+        if (record.state != State.FAILED) return null
+        val retired = record.releaseGeneration
+        record.owner = Owner.NONE
+        record.state = State.RELEASED
+        return retired
     }
 
     fun completeConferenceRelease(moduleId: String, success: Boolean) {

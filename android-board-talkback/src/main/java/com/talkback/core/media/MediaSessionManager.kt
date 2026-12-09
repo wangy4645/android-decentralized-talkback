@@ -33,8 +33,21 @@ class MediaSessionManager(
         val scope: MediaBearerScope,
         var lifecycle: MediaLifecycle,
         var iceState: String,
-        val generation: Long
+        val generation: Long,
+        val sessionId: String? = null,
     )
+
+    /**
+     * Identity of one native release, assigned when that release is queued and never reused.
+     * A conference close binds its transaction to this operation instead of to the peer.
+     */
+    private class PhysicalReleaseOperation(
+        val operationId: Long,
+        val physicalOrigin: String,
+    ) {
+        @Volatile var closeGeneration: Long? = null
+        @Volatile var retired: Boolean = false
+    }
 
     private data class PendingEngineRequest(
         val scope: MediaBearerScope,
@@ -42,16 +55,23 @@ class MediaSessionManager(
         val sessionId: String?,
         val intent: EngineRequestIntent,
         val onReady: (WebRtcAudioEngine) -> Unit,
-        val onFailed: (() -> Unit)? = null
+        val onFailed: (() -> Unit)? = null,
+        val acceptTicket: Long? = null,
+        val terminal: java.util.concurrent.atomic.AtomicBoolean =
+            java.util.concurrent.atomic.AtomicBoolean(false),
     )
 
     private val entries = ConcurrentHashMap<String, Entry>()
     private val generationByModule = ConcurrentHashMap<String, Long>()
+    private val deliveredEngineCounts = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
     private val pendingClosed = ConcurrentHashMap.newKeySet<String>()
     private val releaseInFlight = ConcurrentHashMap.newKeySet<String>()
     private val releaseOriginByModule = ConcurrentHashMap<String, String>()
     private val pendingEngineRequests = ConcurrentHashMap<String, MutableList<PendingEngineRequest>>()
     private val pendingReleaseCompletions = ConcurrentHashMap<String, MutableList<() -> Unit>>()
+    private val nextReleaseOperationId = java.util.concurrent.atomic.AtomicLong(1L)
+    private val releaseOperations = ConcurrentHashMap<Long, PhysicalReleaseOperation>()
+    private val inFlightOperationId = ConcurrentHashMap<String, Long>()
     private val releaseTransactions = ConcurrentHashMap<String, ReleaseTransactionLatch>()
     private val releaseWatchdogGeneration = ConcurrentHashMap<String, Long>()
     @Volatile
@@ -63,10 +83,19 @@ class MediaSessionManager(
     @Volatile
     private var createContinuationEligibility: CreateContinuationEligibility? = null
     @Volatile
+    private var acceptContinuationEligibility: AcceptContinuationEligibility? = null
+    @Volatile
     private var reuseViolations = 0
+    @Volatile
+    private var holdDeferredContinuationProvisionForTest = false
+    private val heldDeferredContinuationProvisions = java.util.ArrayDeque<() -> Unit>()
 
     fun installCreateContinuationEligibility(eligibility: CreateContinuationEligibility) {
         createContinuationEligibility = eligibility
+    }
+
+    fun installAcceptContinuationEligibility(eligibility: AcceptContinuationEligibility) {
+        acceptContinuationEligibility = eligibility
     }
 
     fun installAsyncMeshMediaRelease(release: MeshMediaAsyncRelease) {
@@ -104,6 +133,7 @@ class MediaSessionManager(
         onReady: (WebRtcAudioEngine) -> Unit,
         onFailed: (() -> Unit)? = null,
         intent: EngineRequestIntent = EngineRequestIntent.DEFAULT,
+        acceptTicket: Long? = null,
     ) {
         val existing = entries[moduleId]
         if (scope == MediaBearerScope.VIDEO) {
@@ -124,7 +154,9 @@ class MediaSessionManager(
             )
             val conferenceEntry = existing.scope == MediaBearerScope.CONFERENCE
             if (!engineOwnershipGate.mayGroupMutateEngine(moduleId, conferenceEntry)) {
-                queuePendingEngineRequest(moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed)
+                queuePendingEngineRequest(
+                    moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed, acceptTicket
+                )
                 logOwnershipDeferred(moduleId, "mediaSessionReuse")
                 engineOwnershipGate.deferGroupAction(moduleId) {
                     entries.remove(moduleId)
@@ -134,42 +166,56 @@ class MediaSessionManager(
             }
             entries.remove(moduleId)
             if (asyncRelease != null) {
-                queuePendingEngineRequest(moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed)
+                queuePendingEngineRequest(
+                    moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed, acceptTicket
+                )
                 startGroupReuseRelease(moduleId, sessionId, scope, onReady)
                 return
             }
             closeSync(moduleId, existing)
             awaitClosed(setOf(moduleId))
             factory.release(moduleId)
-            deliverProvisionedEngine(moduleId, scope, "mediaSessionReuse", onReady)
+            deliverProvisionedEngine(
+                moduleId, scope, "mediaSessionReuse", sessionId, onReady, intent, acceptTicket, onFailed
+            )
             return
         }
         if (releaseInFlight.contains(moduleId)) {
-            queuePendingEngineRequest(moduleId, scope, sessionId, intent, onReady, "releaseInFlight", onFailed)
+            queuePendingEngineRequest(
+                moduleId, scope, sessionId, intent, onReady, "releaseInFlight", onFailed, acceptTicket
+            )
             return
         }
         if (scope == MediaBearerScope.GROUP &&
             !engineOwnershipGate.mayGroupMutateEngine(moduleId, hasActiveConferenceEntry = false)
         ) {
-            queuePendingEngineRequest(moduleId, scope, sessionId, intent, onReady, "ownershipBarrier", onFailed)
+            queuePendingEngineRequest(
+                moduleId, scope, sessionId, intent, onReady, "ownershipBarrier", onFailed, acceptTicket
+            )
             logOwnershipDeferred(moduleId, "requestEngine")
             engineOwnershipGate.deferGroupAction(moduleId) {
                 if (asyncRelease != null) {
                     beginAsyncFactoryRelease(moduleId, sessionId, "mediaSessionProvision") { }
                 } else {
                     factory.release(moduleId)
-                    deliverProvisionedEngine(moduleId, scope, "requestEngine", onReady)
+                    deliverProvisionedEngine(
+                        moduleId, scope, "requestEngine", sessionId, onReady, intent, acceptTicket, onFailed
+                    )
                 }
             }
             return
         }
         if (asyncRelease != null) {
-            queuePendingEngineRequest(moduleId, scope, sessionId, intent, onReady, "requestEngine", onFailed)
+            queuePendingEngineRequest(
+                moduleId, scope, sessionId, intent, onReady, "requestEngine", onFailed, acceptTicket
+            )
             beginAsyncFactoryRelease(moduleId, sessionId, "mediaSessionProvision") { }
             return
         }
         factory.release(moduleId)
-        deliverProvisionedEngine(moduleId, scope, "requestEngine", onReady)
+        deliverProvisionedEngine(
+            moduleId, scope, "requestEngine", sessionId, onReady, intent, acceptTicket, onFailed
+        )
     }
 
     fun close(moduleId: String, sessionId: String? = null) {
@@ -280,6 +326,43 @@ class MediaSessionManager(
 
     internal fun releaseInFlightModules(): Set<String> = releaseInFlight.toSet()
 
+    /** Desk gate: fail the in-flight release the same way the 8s watchdog does, without sleeping. */
+    internal fun testFireReleaseWatchdog(moduleId: String): Boolean {
+        val generation = releaseWatchdogGeneration[moduleId] ?: return false
+        if (!releaseInFlight.contains(moduleId)) return false
+        val operation = inFlightOperationId[moduleId]?.let { releaseOperations[it] }
+        val origin = when {
+            operation?.closeGeneration == generation -> "mediaSessionClose"
+            else -> releaseOriginByModule[moduleId] ?: return false
+        }
+        preemptHungRelease(moduleId, origin, generation)
+        return true
+    }
+
+    internal fun testHoldDeferredContinuationProvision(hold: Boolean) {
+        holdDeferredContinuationProvisionForTest = hold
+    }
+
+    internal fun testHeldDeferredContinuationCount(): Int = heldDeferredContinuationProvisions.size
+
+    internal fun testReleaseNextDeferredContinuation(): Boolean {
+        val next = heldDeferredContinuationProvisions.pollFirst() ?: return false
+        next()
+        return true
+    }
+
+    internal fun testReleaseWatchdogGeneration(moduleId: String): Long? =
+        releaseWatchdogGeneration[moduleId]
+
+    internal fun testDeliveredEngineCount(moduleId: String): Int =
+        deliveredEngineCounts[moduleId]?.get() ?: 0
+
+    fun conferenceEntrySessionId(moduleId: String): String? =
+        entries[moduleId]?.takeIf { it.scope == MediaBearerScope.CONFERENCE }?.sessionId
+
+    fun recoverFailedConferenceOwnership(moduleId: String): Long? =
+        engineOwnershipGate.recoverFailedForNewAttempt(moduleId)
+
     internal fun engineOwnershipGateForTest(): EngineOwnershipGate = engineOwnershipGate
 
     private fun startGroupReuseRelease(
@@ -317,55 +400,84 @@ class MediaSessionManager(
             }
             return
         }
+        val ownedEngine = factory.get(moduleId)
         val release = asyncRelease ?: run {
             if (origin == "mediaSessionClose") {
                 engineOwnershipGate.beginConferenceRelease(moduleId)
             }
-            factory.release(moduleId)
+            factory.releaseIfSame(moduleId, ownedEngine)
             completeReleaseTerminal(moduleId, origin, success = true)
             onComplete()
             return
         }
         if (!releaseInFlight.add(moduleId)) {
+            if (origin == "mediaSessionClose") {
+                ensureCloseTransactionForInFlightRelease(moduleId)
+            }
             queueReleaseCompletion(moduleId, onComplete)
             return
         }
         releaseOriginByModule[moduleId] = origin
         pendingClosed.add(moduleId)
         MediaObservabilityLog.mediaReleaseScheduled(moduleId, origin)
+        val operation = PhysicalReleaseOperation(
+            operationId = nextReleaseOperationId.getAndIncrement(),
+            physicalOrigin = origin,
+        )
+        releaseOperations[operation.operationId] = operation
+        inFlightOperationId[moduleId] = operation.operationId
         if (origin == "mediaSessionClose") {
-            beginConferenceReleaseTransaction(moduleId, origin)
+            bindCloseTransaction(moduleId, operation)
         }
         release.release(
             moduleId = moduleId,
             sessionId = sessionId,
             origin = origin,
-            releaseAction = { factory.release(moduleId) },
+            releaseAction = { factory.releaseIfSame(moduleId, ownedEngine) },
             onReleased = { success ->
-                if (success) {
-                    handleAsyncReleaseSuccess(moduleId, origin, onComplete)
-                } else {
-                    handleAsyncReleaseFailed(moduleId, origin, onComplete)
-                }
+                handlePhysicalReleaseCallback(moduleId, operation.operationId, success, onComplete)
             }
         )
     }
 
-    private fun beginConferenceReleaseTransaction(moduleId: String, origin: String) {
-        releaseTransactions[moduleId] = ReleaseTransactionLatch()
+    private fun beginConferenceReleaseTransaction(moduleId: String, origin: String): Long {
         val generation = (releaseWatchdogGeneration[moduleId] ?: 0L) + 1L
         releaseWatchdogGeneration[moduleId] = generation
+        releaseTransactions[moduleId] = ReleaseTransactionLatch(generation)
+        engineOwnershipGate.assignReleaseGeneration(moduleId, generation)
         releaseWatchdogScheduler.schedule(releaseWatchdogCompleteMs) {
             runOnCoordinatorTurn {
                 maybePreemptHungRelease(moduleId, origin, generation)
             }
         }
+        return generation
+    }
+
+    /**
+     * A conference close that arrives while a physical release is in flight does not start a second
+     * native release. The close transaction is bound to that release's operation id. The callback
+     * captured the same id when the release was queued, so a later close on this peer cannot be
+     * claimed by the older callback.
+     */
+    private fun ensureCloseTransactionForInFlightRelease(moduleId: String) {
+        val operationId = inFlightOperationId[moduleId] ?: return
+        val operation = releaseOperations[operationId] ?: return
+        bindCloseTransaction(moduleId, operation)
+    }
+
+    private fun bindCloseTransaction(moduleId: String, operation: PhysicalReleaseOperation) {
+        if (operation.retired || operation.closeGeneration != null) return
+        if (engineOwnershipGate.stateSnapshot(moduleId)?.second != EngineOwnershipGate.State.RELEASING) {
+            engineOwnershipGate.beginConferenceRelease(moduleId)
+        }
+        operation.closeGeneration = beginConferenceReleaseTransaction(moduleId, "mediaSessionClose")
     }
 
     private fun maybePreemptHungRelease(moduleId: String, origin: String, generation: Long) {
         if (releaseWatchdogGeneration[moduleId] != generation) return
         val latch = releaseTransactions[moduleId] ?: return
         if (!latch.isRunning()) return
+        if (latch.generation != generation) return
         if (!releaseInFlight.contains(moduleId)) return
         preemptHungRelease(moduleId, origin, generation)
     }
@@ -373,6 +485,7 @@ class MediaSessionManager(
     private fun preemptHungRelease(moduleId: String, origin: String, generation: Long) {
         if (releaseWatchdogGeneration[moduleId] != generation) return
         val latch = releaseTransactions[moduleId] ?: return
+        if (latch.generation != generation) return
         if (!latch.markFailedIfRunning()) return
         invalidateReleaseWatchdog(moduleId)
         MediaObservabilityLog.mediaReleaseFailed(
@@ -380,45 +493,105 @@ class MediaSessionManager(
             origin,
             ReleaseWatchdogContracts.CAUSE_HUNG_RUNTIME
         )
+        failQueuedAcceptContinuations(moduleId)
+        val currentOperation = inFlightOperationId[moduleId]?.let { releaseOperations[it] }
+        if (currentOperation != null && currentOperation.closeGeneration == generation) {
+            retirePhysicalRelease(moduleId, currentOperation)
+        }
         clearReleaseRuntimeState(moduleId)
         completeReleaseTerminal(moduleId, origin, success = false)
         pendingReleaseCompletions.remove(moduleId)?.forEach { it() }
     }
 
-    private fun handleAsyncReleaseSuccess(moduleId: String, origin: String, onComplete: () -> Unit) {
-        if (origin == "mediaSessionClose") {
-            val latch = releaseTransactions[moduleId]
-            if (latch != null) {
-                if (latch.isFailed()) {
-                    MediaObservabilityLog.mediaReleaseLateCompletion(moduleId, origin)
-                    clearReleaseRuntimeState(moduleId)
-                    onComplete()
-                    pendingReleaseCompletions.remove(moduleId)?.forEach { it() }
-                    invalidateReleaseWatchdog(moduleId)
-                    releaseTransactions.remove(moduleId)
-                    return
-                }
-                if (!latch.markReleasedIfRunning()) {
-                    clearReleaseRuntimeState(moduleId)
-                    onComplete()
-                    return
-                }
-                invalidateReleaseWatchdog(moduleId)
-                releaseTransactions.remove(moduleId)
+    /**
+     * The callback carries the operation id captured when the physical release was queued.
+     * Ownership is checked before any gate, queue, or successor transaction is touched.
+     * After the watchdog retires an operation, that id can never terminalize a later release.
+     */
+    private fun handlePhysicalReleaseCallback(
+        moduleId: String,
+        operationId: Long,
+        success: Boolean,
+        onComplete: () -> Unit,
+    ) {
+        val operation = releaseOperations[operationId]
+        if (!callbackOwnsPhysicalRelease(moduleId, operationId, operation)) {
+            if (operation != null) {
+                operation.retired = true
+                releaseOperations.remove(operationId)
             }
+            MediaObservabilityLog.mediaReleaseLateCompletion(
+                moduleId,
+                operation?.physicalOrigin ?: "released",
+            )
+            onComplete()
+            return
         }
-        MediaObservabilityLog.mediaReleased(moduleId, origin)
-        completeAsyncFactoryRelease(moduleId, origin, onComplete)
+        val closeGeneration = operation!!.closeGeneration
+        if (closeGeneration != null) {
+            handleBoundCloseCallback(moduleId, operation, closeGeneration, success, onComplete)
+            return
+        }
+        retirePhysicalRelease(moduleId, operation)
+        if (success) {
+            MediaObservabilityLog.mediaReleased(moduleId, operation.physicalOrigin)
+            completeAsyncFactoryRelease(moduleId, operation.physicalOrigin, onComplete)
+        } else {
+            MediaObservabilityLog.mediaReleaseFailed(moduleId, operation.physicalOrigin)
+            completeAsyncFactoryReleaseFailed(moduleId, operation.physicalOrigin, onComplete)
+        }
     }
 
-    private fun handleAsyncReleaseFailed(moduleId: String, origin: String, onComplete: () -> Unit) {
-        if (origin == "mediaSessionClose") {
-            releaseTransactions[moduleId]?.markFailedIfRunning()
-            invalidateReleaseWatchdog(moduleId)
-            releaseTransactions.remove(moduleId)
+    private fun callbackOwnsPhysicalRelease(
+        moduleId: String,
+        operationId: Long,
+        operation: PhysicalReleaseOperation?,
+    ): Boolean {
+        if (operation == null || operation.retired) return false
+        if (inFlightOperationId[moduleId] != operationId) return false
+        return releaseInFlight.contains(moduleId)
+    }
+
+    private fun handleBoundCloseCallback(
+        moduleId: String,
+        operation: PhysicalReleaseOperation,
+        closeGeneration: Long,
+        success: Boolean,
+        onComplete: () -> Unit,
+    ) {
+        val latch = releaseTransactions[moduleId]
+        if (latch == null || latch.generation != closeGeneration || !latch.isRunning()) {
+            MediaObservabilityLog.mediaReleaseLateCompletion(moduleId, "mediaSessionClose")
+            onComplete()
+            return
         }
-        MediaObservabilityLog.mediaReleaseFailed(moduleId, origin)
-        completeAsyncFactoryReleaseFailed(moduleId, origin, onComplete)
+        if (success) {
+            if (!latch.markReleasedIfRunning()) {
+                MediaObservabilityLog.mediaReleaseLateCompletion(moduleId, "mediaSessionClose")
+                onComplete()
+                return
+            }
+        } else if (!latch.markFailedIfRunning()) {
+            MediaObservabilityLog.mediaReleaseLateCompletion(moduleId, "mediaSessionClose")
+            onComplete()
+            return
+        }
+        retirePhysicalRelease(moduleId, operation)
+        invalidateReleaseWatchdog(moduleId)
+        releaseTransactions.remove(moduleId, latch)
+        if (success) {
+            MediaObservabilityLog.mediaReleased(moduleId, "mediaSessionClose")
+            completeAsyncFactoryRelease(moduleId, "mediaSessionClose", onComplete)
+        } else {
+            MediaObservabilityLog.mediaReleaseFailed(moduleId, "mediaSessionClose")
+            completeAsyncFactoryReleaseFailed(moduleId, "mediaSessionClose", onComplete)
+        }
+    }
+
+    private fun retirePhysicalRelease(moduleId: String, operation: PhysicalReleaseOperation) {
+        operation.retired = true
+        releaseOperations.remove(operation.operationId)
+        inFlightOperationId.remove(moduleId, operation.operationId)
     }
 
     private fun clearReleaseRuntimeState(moduleId: String) {
@@ -457,6 +630,7 @@ class MediaSessionManager(
         } else {
             scheduleGroupReleaseInFlightPendingDrainAfterClose(moduleId)
             scheduleCreateContinuationDrainAfterClose(moduleId)
+            scheduleAcceptContinuationDrainAfterClose(moduleId)
         }
     }
 
@@ -553,20 +727,70 @@ class MediaSessionManager(
         }
     }
 
+    private fun continuationStillEligible(moduleId: String, request: PendingEngineRequest): Boolean {
+        val sessionId = request.sessionId
+        return when (request.intent) {
+            EngineRequestIntent.ACCEPT_CONTINUATION ->
+                acceptContinuationEligibility?.isEligible(sessionId, moduleId, request.acceptTicket) == true
+            EngineRequestIntent.CREATE_CONTINUATION ->
+                createContinuationEligibility?.isEligible(sessionId, moduleId) == true
+            EngineRequestIntent.DEFAULT -> true
+        }
+    }
+
+    private fun failQueuedAcceptContinuations(moduleId: String) {
+        val pending = pendingEngineRequests[moduleId] ?: return
+        val accept = pending.filter { it.intent == EngineRequestIntent.ACCEPT_CONTINUATION }
+        if (accept.isEmpty()) return
+        pending.removeAll(accept.toSet())
+        if (pending.isEmpty()) {
+            pendingEngineRequests.remove(moduleId)
+        }
+        accept.forEach { request -> notifyAcceptContinuationFailed(moduleId, request) }
+    }
+
+    private fun notifyAcceptContinuationFailed(moduleId: String, request: PendingEngineRequest) {
+        if (!request.terminal.compareAndSet(false, true)) return
+        MediaObservabilityLog.mediaProvisionFailed(moduleId, request.scope, request.origin)
+        request.onFailed?.invoke()
+    }
+
     private fun runCreateContinuationProvision(
         moduleId: String,
         pending: List<PendingEngineRequest>,
     ) {
         val provision = {
             pending.forEach { request ->
-                MediaObservabilityLog.mediaProvisionRequested(
+                if (request.intent != EngineRequestIntent.ACCEPT_CONTINUATION) {
+                    if (!request.terminal.compareAndSet(false, true)) return@forEach
+                    if (!continuationStillEligible(moduleId, request)) {
+                        MediaObservabilityLog.mediaProvisionFailed(moduleId, request.scope, request.origin)
+                        request.onFailed?.invoke()
+                        return@forEach
+                    }
+                }
+                val created = deliverProvisionedEngine(
                     moduleId,
                     request.scope,
-                    request.origin
+                    request.origin,
+                    request.sessionId,
+                    request.onReady,
+                    request.intent,
+                    request.acceptTicket,
+                    request.onFailed,
+                    request.terminal,
                 )
-                deliverProvisionedEngine(moduleId, request.scope, request.origin, request.onReady)
-                MediaObservabilityLog.mediaCreateContinuationResumed(moduleId, request.sessionId)
+                if (created) {
+                    MediaObservabilityLog.mediaCreateContinuationResumed(moduleId, request.sessionId)
+                }
             }
+        }
+        if (
+            holdDeferredContinuationProvisionForTest &&
+            pending.any { it.intent == EngineRequestIntent.ACCEPT_CONTINUATION }
+        ) {
+            heldDeferredContinuationProvisions.addLast(provision)
+            return
         }
         val deferral = coordinatorDeferral
         if (deferral != null) {
@@ -639,6 +863,54 @@ class MediaSessionManager(
     }
 
     /**
+     * Participant accept queued during [mediaSessionClose] must resume or fail.
+     * DEFAULT conference requests stay stacked; only [EngineRequestIntent.ACCEPT_CONTINUATION] is drained.
+     */
+    private fun scheduleAcceptContinuationDrainAfterClose(moduleId: String) {
+        if (!engineOwnershipGate.mayProvisionAfterRelease(moduleId)) return
+        val pendingList = pendingEngineRequests[moduleId] ?: return
+        val candidates = pendingList.filter {
+            it.scope == MediaBearerScope.CONFERENCE &&
+                it.intent == EngineRequestIntent.ACCEPT_CONTINUATION
+        }
+        if (candidates.isEmpty()) return
+
+        val eligibility = acceptContinuationEligibility
+        val newest = candidates.last()
+        val toResume = mutableListOf<PendingEngineRequest>()
+        val toDiscard = mutableListOf<Pair<PendingEngineRequest, String>>()
+        candidates.forEach { request ->
+            val sessionId = request.sessionId
+            when {
+                request !== newest ->
+                    toDiscard.add(request to "superseded")
+                sessionId == null ->
+                    toDiscard.add(request to "session_absent")
+                eligibility == null ->
+                    toDiscard.add(request to "eligibility_unconfigured")
+                !eligibility.isEligible(sessionId, moduleId, request.acceptTicket) ->
+                    toDiscard.add(request to "fence_rejected")
+                else ->
+                    toResume.add(request)
+            }
+        }
+
+        pendingList.removeAll(candidates.toSet())
+        if (pendingList.isEmpty()) {
+            pendingEngineRequests.remove(moduleId)
+        }
+
+        if (toResume.isNotEmpty()) {
+            engineOwnershipGate.consumeReleaseBarrier(moduleId)
+            runCreateContinuationProvision(moduleId, toResume)
+        }
+        toDiscard.forEach { (request, _) ->
+            MediaObservabilityLog.mediaProvisionFailed(moduleId, request.scope, request.origin)
+            request.onFailed?.invoke()
+        }
+    }
+
+    /**
      * Rejoin release can stack multiple CONFERENCE [requestEngine] callbacks on one drain.
      * Only the last callback may emit an outbound offer; earlier ones are superseded.
      */
@@ -670,7 +942,8 @@ class MediaSessionManager(
         intent: EngineRequestIntent,
         onReady: (WebRtcAudioEngine) -> Unit,
         origin: String,
-        onFailed: (() -> Unit)? = null
+        onFailed: (() -> Unit)? = null,
+        acceptTicket: Long? = null,
     ) {
         pendingEngineRequests.computeIfAbsent(moduleId) { mutableListOf() }
             .add(
@@ -680,7 +953,8 @@ class MediaSessionManager(
                     sessionId = sessionId,
                     intent = intent,
                     onReady = onReady,
-                    onFailed = onFailed
+                    onFailed = onFailed,
+                    acceptTicket = acceptTicket,
                 )
             )
         MediaObservabilityLog.mediaReleaseDeferredCreate(moduleId, scope, intent, sessionId)
@@ -709,12 +983,17 @@ class MediaSessionManager(
                 request.onReady(groupEngine!!)
                 return@forEach
             }
-            MediaObservabilityLog.mediaProvisionRequested(
+            deliverProvisionedEngine(
                 moduleId,
                 request.scope,
-                request.origin
+                request.origin,
+                request.sessionId,
+                request.onReady,
+                request.intent,
+                request.acceptTicket,
+                request.onFailed,
+                request.terminal,
             )
-            deliverProvisionedEngine(moduleId, request.scope, request.origin, request.onReady)
             if (request.scope == MediaBearerScope.GROUP) {
                 groupEngine = getEngine(moduleId)
             }
@@ -725,9 +1004,27 @@ class MediaSessionManager(
         moduleId: String,
         scope: MediaBearerScope,
         origin: String,
-        onReady: (WebRtcAudioEngine) -> Unit
-    ) {
-        val provisioned = provisionNew(moduleId, scope)
+        sessionId: String?,
+        onReady: (WebRtcAudioEngine) -> Unit,
+        intent: EngineRequestIntent = EngineRequestIntent.DEFAULT,
+        acceptTicket: Long? = null,
+        onFailed: (() -> Unit)? = null,
+        terminal: java.util.concurrent.atomic.AtomicBoolean? = null,
+    ): Boolean {
+        if (intent == EngineRequestIntent.ACCEPT_CONTINUATION) {
+            val claimed = terminal?.compareAndSet(false, true) ?: true
+            if (!claimed) return false
+            if (acceptContinuationEligibility?.isEligible(sessionId, moduleId, acceptTicket) != true) {
+                MediaObservabilityLog.mediaProvisionFailed(moduleId, scope, origin)
+                onFailed?.invoke()
+                return false
+            }
+        }
+        MediaObservabilityLog.mediaProvisionRequested(moduleId, scope, origin)
+        val provisioned = provisionNew(moduleId, scope, sessionId)
+        deliveredEngineCounts.computeIfAbsent(moduleId) {
+            java.util.concurrent.atomic.AtomicInteger()
+        }.incrementAndGet()
         MediaObservabilityLog.mediaProvisioned(
             moduleId = moduleId,
             scope = scope,
@@ -737,6 +1034,7 @@ class MediaSessionManager(
             factoryHit = provisioned.factoryHit
         )
         onReady(provisioned.engine)
+        return true
     }
 
     private data class ProvisionedEngine(
@@ -745,20 +1043,26 @@ class MediaSessionManager(
         val factoryHit: FactoryHit
     )
 
-    private fun provisionNew(moduleId: String, scope: MediaBearerScope): ProvisionedEngine {
+    private fun provisionNew(
+        moduleId: String,
+        scope: MediaBearerScope,
+        sessionId: String?,
+    ): ProvisionedEngine {
         val created = factory.getOrCreateDetailed(moduleId)
         val existing = entries[moduleId]
         if (created.factoryHit == FactoryHit.REUSE &&
             existing != null &&
             existing.engine === created.engine
         ) {
-            if (existing.scope != scope) {
-                val updated = existing.copy(scope = scope)
+            val updated = existing.copy(
+                scope = scope,
+                sessionId = sessionId ?: existing.sessionId,
+            )
+            if (updated != existing) {
                 entries[moduleId] = updated
                 logLifecycle(updated)
-                return ProvisionedEngine(updated.engine, updated.generation, created.factoryHit)
             }
-            return ProvisionedEngine(existing.engine, existing.generation, created.factoryHit)
+            return ProvisionedEngine(updated.engine, updated.generation, created.factoryHit)
         }
         val generation =
             if (created.factoryHit == FactoryHit.REUSE) {
@@ -774,7 +1078,8 @@ class MediaSessionManager(
             scope = scope,
             lifecycle = MediaLifecycle.BOOTSTRAPPING,
             iceState = engine.iceConnectionState(),
-            generation = generation
+            generation = generation,
+            sessionId = sessionId,
         )
         entries[moduleId] = entry
         when (scope) {

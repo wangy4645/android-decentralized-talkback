@@ -251,6 +251,58 @@ class ReleaseTransactionWatchdogTest {
         assertTrue(coordinatorTurn.await(500, TimeUnit.MILLISECONDS))
     }
 
+    @Test
+    fun lateCompletionAfterSuccessorReleaseStarts_doesNotTerminalizeSuccessor() {
+        val manager = newManager()
+        val releaseAHold = CountDownLatch(1)
+        val releaseBStarted = CountDownLatch(1)
+        val releaseALate = CountDownLatch(1)
+        val releaseOrdinal = AtomicInteger(0)
+        manager.installAsyncMeshMediaRelease(
+            MeshMediaAsyncRelease { _, _, _, releaseAction, onReleased ->
+                if (releaseOrdinal.incrementAndGet() == 1) {
+                    Thread {
+                        assertTrue(releaseAHold.await(5, TimeUnit.SECONDS))
+                        releaseAction()
+                        coordinator.execute {
+                            onReleased(true)
+                            releaseALate.countDown()
+                        }
+                    }.apply { isDaemon = true }.start()
+                } else {
+                    releaseBStarted.countDown()
+                }
+            }
+        )
+        manager.admitConferenceRelease("M02", sessionId = "release-a", origin = "releaseSessionMedia")
+        val releaseATerminal = CountDownLatch(1)
+        manager.registerHangupMediaBarrier(listOf("M02")) { releaseATerminal.countDown() }
+        fireWatchdogOnCoordinator()
+        assertTrue(releaseATerminal.await(2, TimeUnit.SECONDS))
+        val failed = manager.engineOwnershipGateForTest().stateSnapshot("M02")
+        assertEquals(EngineOwnershipGate.Owner.CONFERENCE_EDGE, failed?.first)
+        assertEquals(EngineOwnershipGate.State.FAILED, failed?.second)
+
+        manager.admitConferenceRelease("M02", sessionId = "release-b", origin = "releaseSessionMedia")
+        assertTrue(releaseBStarted.await(2, TimeUnit.SECONDS))
+        val successorGeneration = manager.testReleaseWatchdogGeneration("M02")
+        val successor = manager.engineOwnershipGateForTest().stateSnapshot("M02")
+        assertEquals(EngineOwnershipGate.State.RELEASING, successor?.second)
+        assertEquals(1, pendingWatchdogActions.size)
+
+        coordinator.execute { releaseAHold.countDown() }
+        assertTrue(releaseALate.await(2, TimeUnit.SECONDS))
+        val drained = CountDownLatch(1)
+        coordinator.execute { drained.countDown() }
+        assertTrue(drained.await(1, TimeUnit.SECONDS))
+
+        val afterLate = manager.engineOwnershipGateForTest().stateSnapshot("M02")
+        assertEquals(successor?.first, afterLate?.first)
+        assertEquals(EngineOwnershipGate.State.RELEASING, afterLate?.second)
+        assertEquals(successorGeneration, manager.testReleaseWatchdogGeneration("M02"))
+        assertEquals(1, pendingWatchdogActions.size)
+    }
+
     @org.junit.After
     fun tearDown() {
         coordinator.shutdownNow()

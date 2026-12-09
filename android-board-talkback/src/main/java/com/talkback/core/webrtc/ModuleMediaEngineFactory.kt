@@ -35,13 +35,24 @@ class ModuleMediaEngineFactory(
     fun get(remoteModuleId: String): WebRtcAudioEngine? = engines[remoteModuleId]
 
     fun release(remoteModuleId: String) {
-        MediaObservabilityLog.releaseEnter(remoteModuleId)
-        val engine = engines.remove(remoteModuleId)
-        if (engine == null) {
-            MediaObservabilityLog.pcCloseSkipped(remoteModuleId, "factoryMiss")
+        releaseIfSame(remoteModuleId, engines[remoteModuleId])
+    }
+
+    /**
+     * Release only the engine instance this transaction captured.
+     * A later occupant of the same moduleId is left in place.
+     */
+    fun releaseIfSame(remoteModuleId: String, expected: WebRtcAudioEngine?) {
+        if (expected == null) {
+            MediaObservabilityLog.pcCloseSkipped(remoteModuleId, "noOwnedEngine")
             return
         }
-        engine.release()
+        if (!engines.remove(remoteModuleId, expected)) {
+            MediaObservabilityLog.pcCloseSkipped(remoteModuleId, "staleEngine")
+            return
+        }
+        MediaObservabilityLog.releaseEnter(remoteModuleId)
+        expected.release()
     }
 
     fun releaseAll() {

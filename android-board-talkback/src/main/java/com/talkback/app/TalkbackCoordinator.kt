@@ -5,6 +5,7 @@ import com.talkback.core.audio.DefaultAudioRouter
 import com.talkback.core.audio.ModuleAudioMixer
 import com.talkback.core.channel.ChannelManager
 import com.talkback.core.channel.ChannelMembershipSnapshot
+import com.talkback.core.media.AcceptContinuationEligibility
 import com.talkback.core.media.CreateContinuationEligibility
 import com.talkback.core.media.EngineRequestIntent
 import com.talkback.core.media.MeshMediaAsyncRelease
@@ -1684,6 +1685,15 @@ class TalkbackCoordinator(
     init {
         mediaRegistry.installAsyncMeshMediaRelease(
             MeshMediaAsyncRelease { moduleId, sessionId, origin, releaseAction, onReleased ->
+                if (holdConferenceMediaReleaseForTest && origin == "mediaSessionClose") {
+                    synchronized(conferenceMediaReleaseHoldLock) {
+                        heldConferenceMediaReleaseContinuations.addLast {
+                            val success = runCatching { releaseAction() }.isSuccess
+                            runOnCoordinator { onReleased(success) }
+                        }
+                    }
+                    return@MeshMediaAsyncRelease
+                }
                 ConferenceMediaJniAffinity.dispatch(
                     peerMediaExecutors,
                     sessionId ?: "mesh|$moduleId",
@@ -1715,6 +1725,11 @@ class TalkbackCoordinator(
         mediaRegistry.installCreateContinuationEligibility(
             CreateContinuationEligibility { sessionId, moduleId ->
                 isCreateContinuationEligible(sessionId, moduleId)
+            }
+        )
+        mediaRegistry.installAcceptContinuationEligibility(
+            AcceptContinuationEligibility { sessionId, moduleId, acceptTicket ->
+                isAcceptContinuationEligible(sessionId, moduleId, acceptTicket)
             }
         )
     }
@@ -2453,6 +2468,19 @@ class TalkbackCoordinator(
     private val pendingConferenceInvitesByChannel = ConcurrentHashMap<String, PendingConferenceInvite>()
     /** Participant accept: bind-drain started for this session id (coordinator thread). */
     private val conferenceAcceptBindDrainStarted = HashSet<String>()
+    /**
+     * One ticket per local accept attempt of a conference id.
+     * A late engine callback must match both the ticket and the live session object.
+     */
+    private val conferenceAcceptEngineTickets = ConcurrentHashMap<String, Long>()
+    private val conferenceAcceptEngineTicketSeq = AtomicLong(1)
+    private val heldConferenceAcceptContinuations = java.util.ArrayDeque<() -> Unit>()
+    @Volatile
+    private var holdConferenceAcceptEngineForTest = false
+    private val conferenceMediaReleaseHoldLock = Any()
+    private val heldConferenceMediaReleaseContinuations = java.util.ArrayDeque<() -> Unit>()
+    @Volatile
+    private var holdConferenceMediaReleaseForTest = false
     private data class PendingConferenceRejoin(
         val hostSessionId: String?,
         val attemptId: Long,
@@ -4629,6 +4657,18 @@ class TalkbackCoordinator(
         return meshRoster(session).any { it.moduleId.value == moduleId }
     }
 
+    private fun isAcceptContinuationEligible(
+        sessionId: String?,
+        moduleId: String,
+        acceptTicket: Long?,
+    ): Boolean {
+        if (sessionId.isNullOrBlank() || moduleId.isBlank() || acceptTicket == null) return false
+        val session = sessions[sessionId] ?: return false
+        if (session.type != SessionType.CONFERENCE || session.accepted) return false
+        if (sessions[sessionId] !== session) return false
+        return conferenceAcceptEngineTickets[sessionId] == acceptTicket
+    }
+
     private fun precheckConferenceInviteBeforeEngine(
         session: TalkbackSession,
         channelId: String,
@@ -4833,6 +4873,23 @@ class TalkbackCoordinator(
         session.leftMemberEndpoints.remove(moduleId)
     }
 
+    private fun issueConferenceAcceptEngineTicket(sessionId: String): Long {
+        val ticket = conferenceAcceptEngineTicketSeq.getAndIncrement()
+        conferenceAcceptEngineTickets[sessionId] = ticket
+        return ticket
+    }
+
+    private fun conferenceAcceptAttemptStillCurrent(session: TalkbackSession, ticket: Long): Boolean =
+        conferenceAcceptEngineTickets[session.id] == ticket && sessions[session.id] === session
+
+    private fun enqueueOrRunConferenceAcceptEngine(block: () -> Unit) {
+        if (holdConferenceAcceptEngineForTest) {
+            heldConferenceAcceptContinuations.addLast(block)
+        } else {
+            block()
+        }
+    }
+
     private fun beginConferenceAcceptWhenEngineReady(
         session: TalkbackSession,
         signal: SignalEnvelope,
@@ -4844,45 +4901,62 @@ class TalkbackCoordinator(
         members: List<EndpointAddress>
     ) {
         val moduleId = caller.moduleId.value
+        val ticket = issueConferenceAcceptEngineTicket(session.id)
+        val finish: (WebRtcAudioEngine) -> Unit = { engine ->
+            enqueueOrRunConferenceAcceptEngine {
+                if (!conferenceAcceptAttemptStillCurrent(session, ticket)) {
+                    log(
+                        "[${session.traceId}] Conference accept completion skipped: " +
+                            "session=${session.id} reason=stale_accept_attempt"
+                    )
+                    return@enqueueOrRunConferenceAcceptEngine
+                }
+                completeConferenceAcceptWithEngine(
+                    session = session,
+                    signal = signal,
+                    fromPeer = fromPeer,
+                    payload = payload,
+                    caller = caller,
+                    callee = callee,
+                    channelId = channelId,
+                    members = members,
+                    engine = engine
+                )
+            }
+        }
         val existing = meshEngineForSession(session, moduleId)
         if (existing != null) {
             qosMonitor.resetMesh(mediaBearerScopeFor(session), moduleId)
             session.meshCompletedModules.remove(moduleId)
-            completeConferenceAcceptWithEngine(
-                session = session,
-                signal = signal,
-                fromPeer = fromPeer,
-                payload = payload,
-                caller = caller,
-                callee = callee,
-                channelId = channelId,
-                members = members,
-                engine = existing
-            )
+            finish(existing)
             return
         }
         rejectForbiddenConferencePeerConnection(session, moduleId)
         conferenceJoinLatencyTracker.onPeerConnectionCreated(session.id, moduleId)
+        val recoveredGeneration = mediaRegistry.recoverFailedConferenceOwnership(moduleId)
+        if (recoveredGeneration != null) {
+            log(
+                "MEDIA_OWNERSHIP_RECOVERED module=$moduleId generation=$recoveredGeneration " +
+                    "reason=conference_accept_retry session=${session.id} ticket=$ticket"
+            )
+        }
         mediaRegistry.requestConferenceEngine(
             remoteModuleId = moduleId,
             sessionId = session.id,
+            intent = EngineRequestIntent.ACCEPT_CONTINUATION,
+            acceptTicket = ticket,
             onReady = { engine ->
-                runOnCoordinator {
-                    completeConferenceAcceptWithEngine(
-                        session = session,
-                        signal = signal,
-                        fromPeer = fromPeer,
-                        payload = payload,
-                        caller = caller,
-                        callee = callee,
-                        channelId = channelId,
-                        members = members,
-                        engine = engine
-                    )
-                }
+                runOnCoordinator { finish(engine) }
             },
             onFailed = {
                 runOnCoordinator {
+                    if (!conferenceAcceptAttemptStillCurrent(session, ticket) || session.accepted) {
+                        log(
+                            "[${session.traceId}] Conference accept provision skipped: " +
+                                "session=${session.id} reason=stale_accept_attempt"
+                        )
+                        return@runOnCoordinator
+                    }
                     handleConferenceAcceptProvisionFailed(
                         session = session,
                         signal = signal,
@@ -4908,7 +4982,7 @@ class TalkbackCoordinator(
         members: List<EndpointAddress>,
         engine: WebRtcAudioEngine
     ) {
-        if (sessions[signal.sessionId]?.id != session.id) {
+        if (sessions[signal.sessionId] !== session) {
             log(
                 "[${session.traceId}] Conference accept completion skipped: session=${signal.sessionId} " +
                     "reason=session_gone"
@@ -5018,6 +5092,12 @@ class TalkbackCoordinator(
         conferenceAdmissionTracker.completeAdmissionHandoff(
             conferenceAdmissionKey(signal.sessionId, moduleId)
         )
+        if (!session.accepted) {
+            abortUnacceptedConferenceAcceptAfterProvisionFailure(session, channelId, moduleId)
+            pendingConferenceInvitesByChannel.remove(channelId)
+            releaseChannelModeIfIdle(channelId)
+            return
+        }
         sendSignal(
             fromPeer,
             buildSignedEnvelope(
@@ -5032,6 +5112,52 @@ class TalkbackCoordinator(
             hangupInternal(session.id)
         }
         pendingConferenceInvitesByChannel.remove(channelId)
+    }
+
+    /**
+     * The join never reached [TalkbackSession.accepted]. End Connecting and keep the meeting hint.
+     * Do not hang up: that clears the right to retry the same host session, and do not open another
+     * media release when this attempt never registered an engine.
+     */
+    private fun abortUnacceptedConferenceAcceptAfterProvisionFailure(
+        session: TalkbackSession,
+        channelId: String,
+        moduleId: String,
+    ) {
+        if (sessions[session.id] !== session) return
+        val hostModuleId = session.initiatorModuleId?.value
+        if (!hostModuleId.isNullOrBlank() && hostModuleId != localModuleId.value) {
+            val hostKey = session.groupMembers
+                .firstOrNull { it.moduleId.value == hostModuleId }
+                ?.key
+                ?: "$hostModuleId-E01"
+            recordActiveConferenceHint(
+                channelId = channelId,
+                hostSessionId = session.id,
+                hostModuleId = hostModuleId,
+                hostKey = hostKey,
+                membershipEpoch = session.rosterEpoch,
+            )
+        }
+        pendingRejoinByChannel.remove(channelId)?.timeoutFuture?.cancel(false)
+        conferenceRejoinStartedAtByChannel.remove(channelId)
+        conferenceAcceptEngineTickets.remove(session.id)
+        conferenceAcceptBindDrainStarted.remove(session.id)
+        conferenceControlSnapshots.remove(session.id)
+        val removed = removeConferenceSessionAudited(session.id, "accept_provision_failed") ?: session
+        pendingIceBySession.remove(session.id)
+        releaseSessionMedia(removed, admitEngineRelease = false)
+        if (mediaRegistry.conferenceEntrySessionId(moduleId) == session.id) {
+            mediaRegistry.admitConferenceRelease(
+                remoteModuleId = moduleId,
+                sessionId = session.id,
+                origin = "accept_provision_failed",
+            )
+        }
+        log(
+            "CONFERENCE_ACCEPT_PROVISION_FAILED_BEFORE_ACCEPT ch=$channelId " +
+                "session=${session.id} remote=$moduleId hintKept=true"
+        )
     }
 
     /**
@@ -6467,9 +6593,15 @@ class TalkbackCoordinator(
                     mediaRegistry.abortPendingNegotiation(abortPeerIds)
                 }
                 val snapshot = conferenceControlSnapshots.remove(sid)
-                if (snapshot != null && snapshot.localAdmissionId > 0L) {
+                conferenceAcceptEngineTickets.remove(sid)
+                if (snapshot != null && snapshot.localAdmissionId > 0L && activeSession.accepted) {
                     dispatchConferenceControlLeaveFromSnapshot(snapshot, reason, caller)
                     clearConferenceLeaveSignal(sid, snapshot.localAdmissionId)
+                } else if (!activeSession.accepted) {
+                    log(
+                        "CONFERENCE_JOIN_CANCEL_BEFORE_ACCEPT ch=$channelId session=$sid " +
+                            "reason=$reason caller=$caller"
+                    )
                 }
                 val removed = removeConferenceSessionAudited(sid, caller) ?: activeSession
                 pendingIceBySession.remove(sid)
@@ -10207,6 +10339,66 @@ class TalkbackCoordinator(
     internal fun testHasConferenceSession(sessionId: String): Boolean =
         sessions[sessionId]?.type == SessionType.CONFERENCE
 
+    internal fun testHoldConferenceAcceptEngine(hold: Boolean) = runOnCoordinatorSync {
+        holdConferenceAcceptEngineForTest = hold
+    }
+
+    internal fun testHoldConferenceMediaRelease(hold: Boolean) = runOnCoordinatorSync {
+        holdConferenceMediaReleaseForTest = hold
+    }
+
+    internal fun testReleaseNextHeldConferenceMediaRelease(): Boolean = runOnCoordinatorSync {
+        val next = synchronized(conferenceMediaReleaseHoldLock) {
+            heldConferenceMediaReleaseContinuations.pollFirst()
+        } ?: return@runOnCoordinatorSync false
+        next()
+        true
+    }
+
+    internal fun testConferenceReleaseInFlight(moduleId: String): Boolean =
+        mediaRegistry.sessionManager.releaseInFlightModules().contains(moduleId)
+
+    internal fun testFireReleaseWatchdog(moduleId: String): Boolean = runOnCoordinatorSync {
+        mediaRegistry.sessionManager.testFireReleaseWatchdog(moduleId)
+    }
+
+    internal fun testHoldDeferredContinuationProvision(hold: Boolean) = runOnCoordinatorSync {
+        mediaRegistry.sessionManager.testHoldDeferredContinuationProvision(hold)
+    }
+
+    internal fun testHeldDeferredContinuationCount(): Int = runOnCoordinatorSync {
+        mediaRegistry.sessionManager.testHeldDeferredContinuationCount()
+    }
+
+    internal fun testReleaseNextDeferredContinuation(): Boolean = runOnCoordinatorSync {
+        mediaRegistry.sessionManager.testReleaseNextDeferredContinuation()
+    }
+
+    internal fun testMeshEngineScope(moduleId: String): String? =
+        mediaRegistry.sessionManager.getState(moduleId)?.scope?.name
+
+    internal fun testDeliveredEngineCount(moduleId: String): Int =
+        mediaRegistry.sessionManager.testDeliveredEngineCount(moduleId)
+
+    internal fun testHeldConferenceAcceptEngineCount(): Int = runOnCoordinatorSync {
+        heldConferenceAcceptContinuations.size
+    }
+
+    internal fun testReleaseNextHeldConferenceAcceptEngine(): Boolean = runOnCoordinatorSync {
+        val next = heldConferenceAcceptContinuations.pollFirst() ?: return@runOnCoordinatorSync false
+        next()
+        true
+    }
+
+    /** Ends the current rejoin wait without dropping the saved meeting hint. */
+    internal fun testExpireConferenceRejoinWait(channelId: String): Boolean = runOnCoordinatorSync {
+        val current = pendingRejoinByChannel[channelId] ?: return@runOnCoordinatorSync false
+        current.timeoutFuture?.cancel(false)
+        pendingRejoinByChannel.remove(channelId, current)
+        conferenceRejoinStartedAtByChannel.remove(channelId)
+        true
+    }
+
     internal fun testApplyAcceptedConferenceRoster(sessionId: String, moduleIds: List<String>) =
         runOnCoordinatorSync {
             val session = sessions.getValue(sessionId)
@@ -11777,7 +11969,10 @@ class TalkbackCoordinator(
                         if (current != null && current.attemptId == attemptId) {
                             pendingRejoinByChannel.remove(channelId, current)
                             conferenceRejoinStartedAtByChannel.remove(channelId)
-                            log("Conference rejoin attempt timed out ch=$channelId attempt=$attemptId")
+                            log(
+                                "Conference rejoin attempt timed out ch=$channelId attempt=$attemptId " +
+                                    "hintKept=${lastRejoinableConferenceByChannel.containsKey(channelId)}"
+                            )
                         }
                     }
                 },
@@ -16853,7 +17048,7 @@ class TalkbackCoordinator(
         }
     }
 
-    private fun releaseSessionMedia(session: TalkbackSession) {
+    private fun releaseSessionMedia(session: TalkbackSession, admitEngineRelease: Boolean = true) {
         dropGroupOutboundIceHold(
             sessionId = session.id,
             peer = null,
@@ -16866,7 +17061,9 @@ class TalkbackCoordinator(
             ReplacementCutoverAnchorSuspensionRegistry.clearOnSessionTeardown(session.id)
             ConferenceSessionMediaCoordinatorDelegate.onConferenceSessionStopped(session.id)
             unregisterMeetingProfile01Session(session.id)
-            admitConferenceMediaRelease(session)
+            if (admitEngineRelease) {
+                admitConferenceMediaRelease(session)
+            }
         }
         setPlaybackEnabled(session, enabled = false, reason = "release_media")
         stopSessionCapture(session)
@@ -23104,6 +23301,15 @@ class TalkbackCoordinator(
     }
 
     internal fun testBlockPeerControlSignaling(moduleId: String, blocked: Boolean = true) = runOnCoordinator {
+        applyTestPeerControlSignalingBlock(moduleId, blocked)
+    }
+
+    internal fun testBlockPeerControlSignalingSync(moduleId: String, blocked: Boolean = true) =
+        runOnCoordinatorSync {
+            applyTestPeerControlSignalingBlock(moduleId, blocked)
+        }
+
+    private fun applyTestPeerControlSignalingBlock(moduleId: String, blocked: Boolean) {
         if (blocked) {
             testPeerControlSignalingBlocked.add(moduleId)
         } else {

@@ -13,4 +13,10 @@ enum class EngineRequestIntent {
 
     /** Conference CREATE invite — eligible for post-[mediaSessionClose] continuation drain. */
     CREATE_CONTINUATION,
+
+    /**
+     * Participant accept while the previous peer engine release is still in flight.
+     * Resumed after [mediaSessionClose] only when the accept attempt is still current.
+     */
+    ACCEPT_CONTINUATION,
 }
