@@ -62,7 +62,9 @@ class FloorLateGrantDiscardIntegrationTest {
             sessionId = m03SessionId,
             authority = nodeM01.localEndpoint,
             grantee = nodeM03.localEndpoint,
-            floorVersion = requestVersion
+            floorVersion = 1L,
+            floorEpoch = 0L,
+            requestVersion = requestVersion
         )
         Thread.sleep(200L)
         val snap = nodeM03.runtime.sessionSnapshots().first { it.sessionId == m03SessionId }

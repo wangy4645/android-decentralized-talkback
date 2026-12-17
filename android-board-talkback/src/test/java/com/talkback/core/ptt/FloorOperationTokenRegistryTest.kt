@@ -80,4 +80,23 @@ class FloorOperationTokenRegistryTest {
         assertNull(registry.validTokenFor(identity))
         assertFalse(registry.isWithdrawn(identity, version = 3L))
     }
+
+    @Test
+    fun create_ignoresOlderVersionWhenValidTokenExists() {
+        val newer = registry.create(identity, version = 8L)
+        val stale = registry.create(identity, version = 5L)
+        assertEquals(newer, stale)
+        assertEquals(8L, registry.validTokenFor(identity)?.version)
+    }
+
+    @Test
+    fun staleWithdrawal_doesNotInvalidateNewerRequestToken() {
+        registry.create(identity, version = 5L)
+        registry.recordWithdrawal(identity, version = 5L)
+        val newer = registry.create(identity, version = 8L)
+        registry.recordWithdrawal(identity, version = 5L)
+        assertEquals(newer, registry.validTokenFor(identity))
+        assertTrue(registry.isWithdrawn(identity, version = 5L))
+        assertFalse(registry.isWithdrawn(identity, version = 8L))
+    }
 }

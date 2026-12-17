@@ -94,16 +94,17 @@ class FloorOwnerTest {
     }
 
     @Test
-    fun commitGrant_discardsOnVersionMismatch() {
+    fun commitGrant_discardsOnRequestVersionMismatch() {
         val owner = FloorOwner()
         val identity = FloorOperationIdentity("sess-1", m02.key)
-        owner.createRequestToken("sess-1", m02, version = 3L)
+        owner.createRequestToken("sess-1", m02, version = 6L)
         val outcome = owner.commitGrant(
             FloorGrantCompletion(
                 owner = m02,
-                floorVersion = 1L,
+                floorVersion = 8L,
                 floorEpoch = 0L,
                 priority = EndpointPriority.NORMAL,
+                requestVersion = 5L,
                 alreadyGranted = false
             ),
             requesterIntent = identity
@@ -111,5 +112,26 @@ class FloorOwnerTest {
         assertEquals(FloorCommitResult.DISCARDED, outcome.result)
         assertEquals(FloorCommitDiscardReason.VERSION_MISMATCH, outcome.discardReason)
         assertNull(owner.floor.owner())
+    }
+
+    @Test
+    fun commitGrant_appliesWhenRequestVersionMatchesDespiteHigherFloorVersion() {
+        val owner = FloorOwner()
+        val identity = FloorOperationIdentity("sess-1", m02.key)
+        owner.createRequestToken("sess-1", m02, version = 3L)
+        val outcome = owner.commitGrant(
+            FloorGrantCompletion(
+                owner = m02,
+                floorVersion = 8L,
+                floorEpoch = 0L,
+                priority = EndpointPriority.NORMAL,
+                requestVersion = 3L,
+                alreadyGranted = false
+            ),
+            requesterIntent = identity
+        )
+        assertEquals(FloorCommitResult.APPLIED, outcome.result)
+        assertEquals(m02, owner.floor.owner())
+        assertEquals(8L, owner.floor.version())
     }
 }

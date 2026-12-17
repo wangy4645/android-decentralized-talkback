@@ -11,7 +11,9 @@ data class FloorPayload(
     val priority: EndpointPriority = EndpointPriority.NORMAL,
     val requesterKey: String = "",
     /** Observability-only correlation id; does not affect floor semantics. */
-    val traceId: Long = 0L
+    val traceId: Long = 0L,
+    /** Original PTT request sequence; present on GRANTED/DENY responses when supported. */
+    val requestVersion: Long? = null
 ) {
     fun encode(): String {
         val json = JSONObject()
@@ -22,6 +24,9 @@ data class FloorPayload(
         if (traceId > 0L) {
             json.put("traceId", traceId)
         }
+        if (requestVersion != null) {
+            json.put("requestVersion", requestVersion)
+        }
         return json.toString()
     }
 
@@ -30,12 +35,18 @@ data class FloorPayload(
             if (raw.isBlank()) return FloorPayload(0, 0)
             return runCatching {
                 val json = JSONObject(raw)
+                val requestVersion = if (json.has("requestVersion")) {
+                    json.optLong("requestVersion")
+                } else {
+                    null
+                }
                 FloorPayload(
                     floorVersion = json.optLong("floorVersion", 0),
                     floorEpoch = json.optLong("floorEpoch", 0),
                     priority = parseEndpointPriority(json.optString("priority", "NORMAL")),
                     requesterKey = json.optString("requesterKey", ""),
-                    traceId = json.optLong("traceId", 0L)
+                    traceId = json.optLong("traceId", 0L),
+                    requestVersion = requestVersion
                 )
             }.getOrDefault(FloorPayload(0, 0))
         }

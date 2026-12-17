@@ -382,6 +382,26 @@ android {
                     "com/talkback/core/model/FloorPayloadTest.kt",
                     "com/talkback/core/model/HelloPayloadTest.kt",
                 ),
+            "floorLifecyclePr3DeskOnly" to
+                listOf(
+                    "com/talkback/core/ptt/FloorOperationTokenRegistryTest.kt",
+                    "com/talkback/core/ptt/PttStateMachineTest.kt",
+                    "com/talkback/core/ptt/FloorOwnerTest.kt",
+                    "com/talkback/core/ptt/FloorOwnerArbitrationTest.kt",
+                    "com/talkback/core/ptt/FloorOwnerGrantCommitTest.kt",
+                    "com/talkback/core/ptt/FloorStateTest.kt",
+                    "com/talkback/core/model/FloorPayloadTest.kt",
+                    "com/talkback/app/FloorLateGrantAuthorityIntegrationTest.kt",
+                    "com/talkback/app/FloorLateGrantDiscardIntegrationTest.kt",
+                    "com/talkback/app/FloorPr3A1RegressionIntegrationTest.kt",
+                    "com/talkback/app/FloorPr3A1LifecycleIntegrationTest.kt",
+                    "com/talkback/app/FloorInvariantIntegrationTest.kt",
+                    "com/talkback/app/UnicastPttRecoveryIntegrationTest.kt",
+                    "com/talkback/core/ptt/GroupFloorControllerTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "presenceStarDeskOnly" to
                 listOf(
                     "com/talkback/core/session/ConferencePresenceStarReadContractTest.kt",

@@ -8,6 +8,9 @@ class FloorOperationTokenRegistry {
     @Synchronized
     fun create(identity: FloorOperationIdentity, version: Long): FloorOperationToken {
         tokensByIdentity[identity]?.let { existing ->
+            if (existing.validity == OperationTokenValidity.VALID && version < existing.version) {
+                return existing
+            }
             if (existing.validity == OperationTokenValidity.VALID) {
                 tokensByIdentity[identity] = existing.withValidity(OperationTokenValidity.INVALIDATED)
             }
@@ -52,12 +55,21 @@ class FloorOperationTokenRegistry {
     fun recordWithdrawal(identity: FloorOperationIdentity, version: Long) {
         withdrawnVersionByIdentity[identity] =
             maxOf(withdrawnVersionByIdentity[identity] ?: 0L, version)
-        invalidate(identity)
+        val current = tokensByIdentity[identity] ?: return
+        if (current.validity == OperationTokenValidity.VALID && current.version <= version) {
+            invalidate(current)
+        }
     }
 
     @Synchronized
     fun isWithdrawn(identity: FloorOperationIdentity, version: Long): Boolean {
         val withdrawn = withdrawnVersionByIdentity[identity] ?: return false
         return version <= withdrawn
+    }
+
+    /** Clears in-flight tokens only; retains withdrawal watermarks for late-message isolation. */
+    @Synchronized
+    fun clearTokensOnly(identity: FloorOperationIdentity) {
+        tokensByIdentity.remove(identity)
     }
 }

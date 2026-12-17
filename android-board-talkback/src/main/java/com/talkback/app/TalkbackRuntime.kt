@@ -734,9 +734,17 @@ class TalkbackRuntime(
         authority: EndpointAddress,
         grantee: EndpointAddress,
         floorVersion: Long,
-        floorEpoch: Long = 0L
+        floorEpoch: Long = 0L,
+        requestVersion: Long? = null
     ) {
-        coordinator.testInjectFloorGranted(sessionId, authority, grantee, floorVersion, floorEpoch)
+        coordinator.testInjectFloorGranted(
+            sessionId,
+            authority,
+            grantee,
+            floorVersion,
+            floorEpoch,
+            requestVersion
+        )
     }
 
     internal fun testArmFloorRequest(sessionId: String): Long =

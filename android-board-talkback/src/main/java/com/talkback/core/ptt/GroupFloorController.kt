@@ -24,6 +24,12 @@ object GroupFloorController {
         return isFloorAuthority(session, localModuleId)
     }
 
+    fun isSignalFromFloorAuthority(session: TalkbackSession, from: EndpointAddress): Boolean {
+        if (session.type != SessionType.GROUP) return true
+        val authority = session.floorAuthorityModuleId ?: session.initiatorModuleId ?: return false
+        return from.moduleId == authority
+    }
+
     fun resolveFloorOwner(
         session: TalkbackSession,
         requesterKey: String
@@ -42,6 +48,15 @@ object GroupFloorController {
 
     fun canonicalRequester(session: TalkbackSession, requester: EndpointAddress): EndpointAddress =
         resolveFloorOwner(session, requester.key) ?: requester
+
+    /** Null when [requester] is not on the current admitted group roster. */
+    fun resolveAdmittedRequester(
+        session: TalkbackSession,
+        requester: EndpointAddress
+    ): EndpointAddress? {
+        if (session.type != SessionType.GROUP) return requester
+        return resolveFloorOwner(session, requester.key)
+    }
 
     private fun moduleIdFromEndpointKey(key: String): String? {
         val dash = key.indexOf('-')

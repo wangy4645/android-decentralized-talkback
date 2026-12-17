@@ -9,6 +9,12 @@ import java.util.concurrent.ConcurrentHashMap
 class InMemorySignalingHub {
     private val byPort = ConcurrentHashMap<Int, InMemorySignalingChannel>()
 
+    /**
+     * When the handler returns true, delivery is deferred (test may call [deliver] manually).
+     */
+    @Volatile
+    var intercept: ((PeerTarget, SignalEnvelope, InMemorySignalingChannel) -> Boolean)? = null
+
     fun register(channel: InMemorySignalingChannel) {
         byPort[channel.localPort] = channel
     }
@@ -18,6 +24,7 @@ class InMemorySignalingHub {
     }
 
     fun deliver(target: PeerTarget, envelope: SignalEnvelope, from: InMemorySignalingChannel) {
+        if (intercept?.invoke(target, envelope, from) == true) return
         val channel = byPort[target.port] ?: return
         channel.deliver(envelope, PeerTarget(from.host, from.localPort))
     }

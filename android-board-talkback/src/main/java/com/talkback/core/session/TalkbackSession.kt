@@ -1,6 +1,7 @@
 package com.talkback.core.session
 
 import com.talkback.core.model.EndpointAddress
+import com.talkback.core.model.EndpointPriority
 import com.talkback.core.model.ModuleId
 import com.talkback.core.ptt.FloorOwner
 import com.talkback.core.ptt.FloorState
@@ -83,6 +84,7 @@ class TalkbackSession(
     var lastFloorRequestMs: Long = 0L
     /** Observability: floor epoch stamped on the most recent local FLOOR_REQUEST. */
     var lastFloorRequestEpoch: Long = -1L
+    var lastFloorRequestPriority: EndpointPriority = EndpointPriority.NORMAL
     /** ADR-0013: bumped on GROUP roster mutation; floor routing must not reuse pre-mutation peer bindings. */
     var floorAuthorityEpoch: Long = 0L
     @Volatile

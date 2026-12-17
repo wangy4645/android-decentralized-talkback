@@ -49,6 +49,27 @@ class FloorPayloadTest {
     }
 
     @Test
+    fun requestVersion_roundTrips_whenPresent() {
+        val grant = FloorPayload(
+            floorVersion = 8L,
+            floorEpoch = 3L,
+            priority = EndpointPriority.DISPATCH,
+            requesterKey = "M03-E01",
+            requestVersion = 5L
+        )
+        val decoded = FloorPayload.decode(grant.encode())
+        assertEquals(8L, decoded.floorVersion)
+        assertEquals(5L, decoded.requestVersion)
+    }
+
+    @Test
+    fun requestVersion_absentOnLegacyWire() {
+        val legacy =
+            """{"floorVersion":8,"floorEpoch":3,"priority":"NORMAL","requesterKey":"M01-E01"}"""
+        assertEquals(null, FloorPayload.decode(legacy).requestVersion)
+    }
+
+    @Test
     fun traceId_preservedThroughGrantBroadcastPayload() {
         val grant = FloorPayload.forRequest(
             EndpointAddress(ModuleId("M03"), EndpointId("E01")),

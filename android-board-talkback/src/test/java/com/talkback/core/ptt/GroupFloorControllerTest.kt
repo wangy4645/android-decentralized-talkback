@@ -28,6 +28,25 @@ class GroupFloorControllerTest {
     }
 
     @Test
+    fun resolveAdmittedRequester_nullWhenNotOnRoster() {
+        val session = TalkbackSession("s1", SessionType.GROUP, m01e01, "CH-01")
+        session.initiatorModuleId = m01
+        session.groupMembers = listOf(m01e01, m02e01)
+        val m03e01 = EndpointAddress(ModuleId("M03"), EndpointId("E01"))
+        assertNull(GroupFloorController.resolveAdmittedRequester(session, m03e01))
+        assertEquals(m02e01, GroupFloorController.resolveAdmittedRequester(session, m02e01))
+    }
+
+    @Test
+    fun grantMustComeFromFloorAuthority() {
+        val session = TalkbackSession("s1", SessionType.GROUP, m01e01, "CH-01")
+        session.initiatorModuleId = m01
+        session.floorAuthorityModuleId = m01
+        assertTrue(GroupFloorController.isSignalFromFloorAuthority(session, m01e01))
+        assertFalse(GroupFloorController.isSignalFromFloorAuthority(session, m02e01))
+    }
+
+    @Test
     fun nonAuthorityIgnoresFloorRequest() {
         val session = TalkbackSession("s1", SessionType.GROUP, m02e01, "CH-01")
         session.initiatorModuleId = m01

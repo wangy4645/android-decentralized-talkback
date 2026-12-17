@@ -24,6 +24,13 @@ enum class SnapshotResult {
     DEFERRED
 }
 
+enum class GrantApplyResult {
+    APPLIED,
+    ALREADY_CURRENT,
+    STALE,
+    CONFLICT
+}
+
 /**
  * Explicit floor ownership with versioned CAS (no wall-clock arbitration).
  */
@@ -68,7 +75,7 @@ class FloorState(
             if (FloorPriorityPolicy.canPreempt(priority, ownerPriority, preemptThreshold)) {
                 owner = requester
                 ownerPriority = priority
-                version = maxOf(version + 1, requestVersion)
+                version += 1
                 epoch += 1
                 return FloorGrantResult.PREEMPTED
             }
@@ -76,7 +83,7 @@ class FloorState(
         }
         owner = requester
         ownerPriority = priority
-        version = maxOf(version + 1, requestVersion)
+        version += 1
         return FloorGrantResult.GRANTED
     }
 
@@ -96,12 +103,24 @@ class FloorState(
         version: Long,
         epoch: Long,
         priority: EndpointPriority = EndpointPriority.NORMAL
-    ) {
-        if (epoch < this.epoch) return
+    ): GrantApplyResult {
+        if (epoch < this.epoch) return GrantApplyResult.STALE
+        if (epoch == this.epoch) {
+            when {
+                version < this.version -> return GrantApplyResult.STALE
+                version == this.version -> {
+                    return when {
+                        this.owner == owner -> GrantApplyResult.ALREADY_CURRENT
+                        else -> GrantApplyResult.CONFLICT
+                    }
+                }
+            }
+        }
         this.owner = owner
         this.ownerPriority = priority
-        this.version = maxOf(this.version, version)
+        this.version = version
         if (epoch > this.epoch) this.epoch = epoch
+        return GrantApplyResult.APPLIED
     }
 
     /**
