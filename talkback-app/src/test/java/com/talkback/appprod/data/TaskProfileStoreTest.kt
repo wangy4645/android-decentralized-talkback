@@ -54,7 +54,7 @@ class TaskProfileStoreTest {
         )
         profileStore.saveProfiles(listOf(profile))
         val loaded = profileStore.listProfiles().single()
-        assertEquals(EndpointPriority.EMERGENCY, loaded.localPriority)
+        assertEquals(EndpointPriority.DISPATCH, loaded.localPriority)
     }
 
     @Test

@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.talkback.core.discovery.StaticPeerConfig
 import com.talkback.core.discovery.StaticPeerEntry
 import com.talkback.core.model.EndpointPriority
+import com.talkback.core.model.normalized
+import com.talkback.core.model.parseEndpointPriority
 
 data class AppConfig(
     val moduleId: String,
@@ -67,9 +69,7 @@ class AppConfigStore(context: Context) {
         )
     }
 
-    private fun parsePriority(raw: String): EndpointPriority =
-        runCatching { EndpointPriority.valueOf(raw.trim().uppercase()) }
-            .getOrDefault(EndpointPriority.NORMAL)
+    private fun parsePriority(raw: String): EndpointPriority = parseEndpointPriority(raw)
 
     fun save(config: AppConfig) {
         prefs.edit()
@@ -91,7 +91,7 @@ class AppConfigStore(context: Context) {
             .putBoolean("meetingLocked", config.meetingLocked)
             .putBoolean("meetingAutoJoin", config.meetingAutoJoin)
             .putString("activeTaskProfileId", config.activeTaskProfileId)
-            .putString("localPriority", config.localPriority.name)
+            .putString("localPriority", config.localPriority.normalized().name)
             .apply()
     }
 }

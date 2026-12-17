@@ -2,6 +2,7 @@ package com.talkback.appprod.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.talkback.core.model.normalized
 
 class TaskProfileStore(context: Context) {
     private val prefs: SharedPreferences =
@@ -64,7 +65,8 @@ class TaskProfileStore(context: Context) {
             sharedSecret = config.sharedSecret,
             channelId = config.defaultChannelId,
             channelDisplayName = config.channelDisplayName,
-            staticPeersJson = config.staticPeersJson
+            staticPeersJson = config.staticPeersJson,
+            localPriority = config.localPriority
         )
         saveProfiles(listOf(profile))
         setActiveProfileId(profile.id)
@@ -72,10 +74,32 @@ class TaskProfileStore(context: Context) {
         prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
     }
 
+    /**
+     * One-time PR2 upgrade: old TaskProfile migration omitted [TaskProfile.localPriority],
+     * leaving the active profile NORMAL while [AppConfig.localPriority] still reflected runtime.
+     */
+    fun reconcilePriorityTierWithAppConfig(appConfigStore: AppConfigStore) {
+        if (prefs.getBoolean(KEY_PRIORITY_TIER_RECONCILED, false)) return
+        val config = appConfigStore.load()
+        val activeId = config.activeTaskProfileId.ifBlank { activeProfileId() }
+        val configPriority = config.localPriority
+        val reconciled = listProfiles().map { profile ->
+            when {
+                profile.id == activeId && profile.localPriority != configPriority ->
+                    profile.copy(localPriority = configPriority)
+                else ->
+                    profile.copy(localPriority = profile.localPriority.normalized())
+            }
+        }
+        saveProfiles(reconciled)
+        prefs.edit().putBoolean(KEY_PRIORITY_TIER_RECONCILED, true).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "talkback_task_profiles"
         private const val KEY_PROFILES_JSON = "profilesJson"
         private const val KEY_ACTIVE_ID = "activeProfileId"
         private const val KEY_MIGRATED = "migrated"
+        private const val KEY_PRIORITY_TIER_RECONCILED = "priorityTierReconciledV1"
     }
 }

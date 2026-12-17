@@ -17,7 +17,7 @@ data class FloorPayload(
         val json = JSONObject()
             .put("floorVersion", floorVersion)
             .put("floorEpoch", floorEpoch)
-            .put("priority", priority.name)
+            .put("priority", priority.normalized().name)
             .put("requesterKey", requesterKey)
         if (traceId > 0L) {
             json.put("traceId", traceId)
@@ -33,9 +33,7 @@ data class FloorPayload(
                 FloorPayload(
                     floorVersion = json.optLong("floorVersion", 0),
                     floorEpoch = json.optLong("floorEpoch", 0),
-                    priority = runCatching {
-                        EndpointPriority.valueOf(json.optString("priority", "NORMAL"))
-                    }.getOrDefault(EndpointPriority.NORMAL),
+                    priority = parseEndpointPriority(json.optString("priority", "NORMAL")),
                     requesterKey = json.optString("requesterKey", ""),
                     traceId = json.optLong("traceId", 0L)
                 )
@@ -51,7 +49,7 @@ data class FloorPayload(
         ): FloorPayload = FloorPayload(
             floorVersion = floorVersion,
             floorEpoch = floorEpoch,
-            priority = priority,
+            priority = priority.normalized(),
             requesterKey = requester.key,
             traceId = traceId
         )

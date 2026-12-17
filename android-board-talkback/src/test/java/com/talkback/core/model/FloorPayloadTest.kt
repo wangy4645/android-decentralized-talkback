@@ -12,6 +12,12 @@ import org.robolectric.annotation.Config
 @Config(manifest = Config.NONE, sdk = [28])
 class FloorPayloadTest {
     @Test
+    fun legacyEmergencyPriority_normalizesToDispatchOnDecode() {
+        val raw = """{"floorVersion":1,"floorEpoch":0,"priority":"EMERGENCY","requesterKey":"M01-E01"}"""
+        assertEquals(EndpointPriority.DISPATCH, FloorPayload.decode(raw).priority)
+    }
+
+    @Test
     fun traceId_roundTrips_whenPresent() {
         val requester = EndpointAddress(ModuleId("M03"), EndpointId("E01"))
         val encoded = FloorPayload.forRequest(

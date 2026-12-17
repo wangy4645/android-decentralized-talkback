@@ -506,7 +506,7 @@
     <string name="task_profile_rf_key_label">RF key label (reminder)</string>
     <string name="task_profile_rf_key_hint">Switch the RF task key using your hardware/config tool before switching to this group in the app.</string>
     <string name="task_profile_priority_label">Local priority (this task)</string>
-    <string name="task_profile_priority_hint">Higher priority wins floor disputes. Emergency can preempt an active speaker.</string>
+    <string name="task_profile_priority_hint">Normal or commander role for this task. Commander can preempt a normal speaker on group PTT (when enabled).</string>
     <string name="task_profile_priority_normal">Normal</string>
     <string name="task_profile_priority_dispatch">Commander</string>
     <string name="task_profile_priority_emergency">Emergency</string>

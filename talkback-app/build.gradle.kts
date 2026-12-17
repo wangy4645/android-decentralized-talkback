@@ -90,6 +90,25 @@ android {
         logger.lifecycle("conferenceUiRosterDeskOnly: MeetingPresence + DisplayState tests")
     }
 
+    if (project.hasProperty("taskProfilePriorityPr2DeskOnly")) {
+        val staging = layout.buildDirectory.dir("unit-test-gate-src/taskProfilePriorityPr2DeskOnly").get().asFile
+        staging.deleteRecursively()
+        copy {
+            from("src/test/java") {
+                include(
+                    "com/talkback/appprod/data/TaskProfileCodecTest.kt",
+                    "com/talkback/appprod/data/TaskProfileStoreTest.kt",
+                    "com/talkback/appprod/data/TaskProfilePriorityReconciliationTest.kt",
+                )
+            }
+            into(staging)
+        }
+        sourceSets.getByName("test") {
+            java.setSrcDirs(listOf(staging))
+        }
+        logger.lifecycle("taskProfilePriorityPr2DeskOnly: TaskProfile config tests only")
+    }
+
     testOptions {
         unitTests {
             isIncludeAndroidResources = true

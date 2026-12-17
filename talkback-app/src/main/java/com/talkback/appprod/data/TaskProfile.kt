@@ -1,6 +1,8 @@
 package com.talkback.appprod.data
 
 import com.talkback.core.model.EndpointPriority
+import com.talkback.core.model.normalized
+import com.talkback.core.model.parseEndpointPriority
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -23,7 +25,7 @@ data class TaskProfile(
         put("channelDisplayName", channelDisplayName)
         put("staticPeersJson", staticPeersJson)
         put("rfKeyLabel", rfKeyLabel)
-        put("localPriority", localPriority.name)
+        put("localPriority", localPriority.normalized().name)
     }
 
     companion object {
@@ -43,7 +45,7 @@ data class TaskProfile(
             channelDisplayName = channelDisplayName.trim().ifEmpty { name },
             staticPeersJson = staticPeersJson,
             rfKeyLabel = rfKeyLabel.trim(),
-            localPriority = localPriority
+            localPriority = localPriority.normalized()
         )
 
         fun fromJson(json: JSONObject): TaskProfile = TaskProfile(
@@ -57,9 +59,7 @@ data class TaskProfile(
             localPriority = parsePriority(json.optString("localPriority", "NORMAL"))
         )
 
-        private fun parsePriority(raw: String): EndpointPriority =
-            runCatching { EndpointPriority.valueOf(raw.trim().uppercase()) }
-                .getOrDefault(EndpointPriority.NORMAL)
+        private fun parsePriority(raw: String): EndpointPriority = parseEndpointPriority(raw)
 
         fun encodeList(profiles: List<TaskProfile>): String {
             val array = JSONArray()

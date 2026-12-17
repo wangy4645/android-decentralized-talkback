@@ -2,6 +2,7 @@ package com.talkback.core.model
 
 import com.talkback.core.session.gbc.trust.mesh.MeshPeerTrustHelloDigest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -28,7 +29,29 @@ class HelloPayloadTest {
         )
         val decoded = HelloPayload.decode(payload.encode())
         assertNotNull(decoded)
-        assertEquals(EndpointPriority.EMERGENCY, decoded!!.endpoints.single().priority)
+        assertEquals(EndpointPriority.DISPATCH, decoded!!.endpoints.single().priority)
+    }
+
+    @Test
+    fun legacyWireEmergencyEndpoint_normalizesToDispatch() {
+        val raw =
+            """{"moduleId":"M02","endpoints":[{"endpointId":"E01","displayName":"Lead","online":true,"priority":"EMERGENCY"}]}"""
+        val decoded = HelloPayload.decode(raw)
+        assertNotNull(decoded)
+        assertEquals(EndpointPriority.DISPATCH, decoded!!.endpoints.single().priority)
+    }
+
+    @Test
+    fun encode_neverPublishesEmergencyPriority_onWire() {
+        val payload = HelloPayload(
+            moduleId = "M02",
+            endpoints = listOf(
+                RemoteEndpointInfo("E01", "Lead", true, EndpointPriority.EMERGENCY)
+            )
+        )
+        val raw = payload.encode()
+        assertFalse(raw.contains("EMERGENCY"))
+        assertTrue(raw.contains("DISPATCH"))
     }
 
     @Test
@@ -75,7 +98,32 @@ class HelloPayloadTest {
         assertEquals(5L, decoded.floorSnapshot!!.epoch)
         assertEquals(6L, decoded.floorSnapshot!!.version)
         assertEquals("M02-E01", decoded.floorSnapshot!!.ownerKey)
-        assertEquals(EndpointPriority.EMERGENCY, decoded.floorSnapshot!!.ownerPriority)
+        assertEquals(EndpointPriority.DISPATCH, decoded.floorSnapshot!!.ownerPriority)
+    }
+
+    @Test
+    fun legacyWireEmergencyFloorSnapshot_normalizesToDispatch() {
+        val raw =
+            """{"moduleId":"M01","endpoints":[],"channelId":"CH-01","floorSnapshot":{"epoch":5,"version":6,"ownerKey":"M02-E01","ownerPriority":"EMERGENCY"}}"""
+        val decoded = HelloPayload.decode(raw)
+        assertEquals(EndpointPriority.DISPATCH, decoded!!.floorSnapshot!!.ownerPriority)
+    }
+
+    @Test
+    fun encode_floorSnapshot_neverPublishesEmergency_onWire() {
+        val payload = HelloPayload(
+            moduleId = "M01",
+            endpoints = emptyList(),
+            floorSnapshot = FloorSnapshotDigest(
+                epoch = 1L,
+                version = 2L,
+                ownerKey = "M01-E01",
+                ownerPriority = EndpointPriority.EMERGENCY
+            )
+        )
+        val raw = payload.encode()
+        assertFalse(raw.contains("EMERGENCY"))
+        assertTrue(raw.contains("DISPATCH"))
     }
 
     @Test

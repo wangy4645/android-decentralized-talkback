@@ -21,6 +21,7 @@ import com.talkback.core.media.MediaTopologyPolicy
 import com.talkback.core.model.EndpointAddress
 import com.talkback.core.model.EndpointId
 import com.talkback.core.model.EndpointPriority
+import com.talkback.core.model.normalized
 import com.talkback.core.model.ModuleId
 import com.talkback.core.ptt.PttEmitTracer
 import com.talkback.core.ptt.PttState
@@ -262,7 +263,7 @@ class TalkbackRuntimeManager(private val appContext: Context) {
             endpointId,
             "PrimaryHandset",
             online = true,
-            priority = config.localPriority
+            priority = config.localPriority.normalized()
         )
     }
 
@@ -694,7 +695,7 @@ class TalkbackRuntimeManager(private val appContext: Context) {
         val config = configStore.load()
         val local = config.moduleId.trim().uppercase()
         PttEmitTracer.recordUiTrigger(sessionId, local, source = "RUNTIME_PRESS_PTT")
-        val priority = config.localPriority
+        val priority = config.localPriority.normalized()
         val rt = runtime
         if (rt == null) {
             PttEmitTracer.recordBlocked(sessionId, local, "RUNTIME", "RUNTIME_NULL")

@@ -506,7 +506,7 @@
     <string name="task_profile_rf_key_label">RF 密钥标签（提醒）</string>
     <string name="task_profile_rf_key_hint">在 App 中切换到此组前，请先用硬件/配置工具切换 RF 任务密钥。</string>
     <string name="task_profile_priority_label">本任务本地优先级</string>
-    <string name="task_profile_priority_hint">优先级高者在话权冲突中优先。紧急可抢占当前讲话者。</string>
+    <string name="task_profile_priority_hint">本任务岗位为普通或指挥。指挥可在组呼中抢占正在发言的普通成员（功能启用后）。</string>
     <string name="task_profile_priority_normal">普通</string>
     <string name="task_profile_priority_dispatch">指挥</string>
     <string name="task_profile_priority_emergency">紧急</string>

@@ -26,7 +26,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.talkback.appprod.R
 import com.talkback.appprod.conference.JoinMeetingIntent
-import com.talkback.core.model.EndpointPriority
 import com.talkback.core.session.ChannelReadiness
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -188,6 +187,8 @@ class TalkFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        actionTilesMeetingMode = null
+        boundMeetingMode = null
         pttRippleAnimator?.stop()
         pttRippleAnimator = null
         releaseLiveRenderers()
@@ -495,9 +496,16 @@ class TalkFragment : Fragment() {
         val txtRecord = view.findViewById<TextView>(R.id.txtActionRecord)
 
         if (meetingMode) {
+            emergency.isVisible = true
+            emergency.isEnabled = true
             txtMonitor.text = getString(R.string.meeting_control_speaker)
             txtEmergency.text = getString(R.string.meeting_control_members)
+            txtEmergency.setTextColor(ContextCompat.getColor(requireContext(), R.color.tb_text_secondary))
             txtRecord.text = getString(R.string.meeting_control_more)
+            emergency.findViewById<ImageView>(R.id.imgActionEmergency)?.apply {
+                setImageResource(R.drawable.ic_action_members)
+                contentDescription = getString(R.string.meeting_control_members)
+            }
             broadcast.setOnClickListener {
                 lifecycleScope.launch(Dispatchers.Default) {
                     val result = viewModel.toggleMeetingMute()
@@ -533,11 +541,11 @@ class TalkFragment : Fragment() {
             view.findViewById<TextView>(R.id.txtActionBroadcast).text =
                 getString(R.string.action_broadcast)
             txtMonitor.text = getString(R.string.action_monitor)
-            txtEmergency.text = getString(R.string.action_emergency)
             txtRecord.text = getString(R.string.action_record)
+            emergency.isVisible = false
+            emergency.isEnabled = false
             broadcast.setOnClickListener { FeaturePlaceholderBottomSheet.showAllCall(this) }
             monitor.setOnClickListener { FeaturePlaceholderBottomSheet.showMonitor(this) }
-            emergency.setOnClickListener { showEmergencyPlaceholder() }
             record.setOnClickListener { FeaturePlaceholderBottomSheet.showRecord(this) }
         }
     }
@@ -666,15 +674,6 @@ class TalkFragment : Fragment() {
         } else {
             getString(R.string.call_audio_route_earpiece)
         }
-    }
-
-    private fun showEmergencyPlaceholder() {
-        val priority = viewModel.activeTaskProfile()?.localPriority
-            ?: viewModel.loadConfig().localPriority
-        FeaturePlaceholderBottomSheet.showEmergency(
-            this,
-            profileReady = priority == EndpointPriority.EMERGENCY
-        )
     }
 
     private fun startMeeting(intent: JoinMeetingIntent, target: MeetingNavigation = MeetingNavigation.MAIN) {

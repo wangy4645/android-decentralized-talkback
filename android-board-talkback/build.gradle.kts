@@ -376,6 +376,12 @@ android {
                     "com/talkback/core/discovery/FixedDiscoveryService.kt",
                     "com/talkback/core/signaling/InMemorySignalingHub.kt",
                 ),
+            "taskProfilePriorityPr2DeskOnly" to
+                listOf(
+                    "com/talkback/core/model/EndpointPriorityNormalizationTest.kt",
+                    "com/talkback/core/model/FloorPayloadTest.kt",
+                    "com/talkback/core/model/HelloPayloadTest.kt",
+                ),
             "presenceStarDeskOnly" to
                 listOf(
                     "com/talkback/core/session/ConferencePresenceStarReadContractTest.kt",

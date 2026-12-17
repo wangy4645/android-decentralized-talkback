@@ -33,3 +33,15 @@ enum class EndpointPriority(val weight: Int) {
     DISPATCH(10),
     EMERGENCY(20)
 }
+
+/** Product tier: NORMAL or DISPATCH. Legacy EMERGENCY maps to DISPATCH. */
+fun EndpointPriority.normalized(): EndpointPriority = when (this) {
+    EndpointPriority.NORMAL -> EndpointPriority.NORMAL
+    EndpointPriority.DISPATCH,
+    EndpointPriority.EMERGENCY -> EndpointPriority.DISPATCH
+}
+
+fun parseEndpointPriority(raw: String): EndpointPriority =
+    runCatching { EndpointPriority.valueOf(raw.trim().uppercase()) }
+        .getOrDefault(EndpointPriority.NORMAL)
+        .normalized()

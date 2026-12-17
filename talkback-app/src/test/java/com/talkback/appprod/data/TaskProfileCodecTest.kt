@@ -32,6 +32,12 @@ class TaskProfileCodecTest {
     }
 
     @Test
+    fun decodeList_legacyEmergency_normalizesToDispatch() {
+        val json = """[{"id":"p1","name":"T","sharedSecret":"s","channelId":"CH-01","localPriority":"EMERGENCY"}]"""
+        assertEquals(EndpointPriority.DISPATCH, TaskProfile.decodeList(json).single().localPriority)
+    }
+
+    @Test
     fun decodeList_missingPriority_defaultsNormal() {
         val json = """[{"id":"p1","name":"T","sharedSecret":"s","channelId":"CH-01"}]"""
         val decoded = TaskProfile.decodeList(json).single()

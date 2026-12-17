@@ -106,7 +106,8 @@
                 style="@style/SettingsPriorityOption"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/task_profile_priority_emergency" />
+                android:text="@string/task_profile_priority_emergency"
+                android:visibility="gone" />
         </RadioGroup>
 
         <TextView

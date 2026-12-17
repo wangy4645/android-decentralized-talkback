@@ -11,6 +11,7 @@ class TaskProfileManager(context: Context) {
 
     fun ensureInitialized() {
         profileStore.migrateFromAppConfigIfNeeded(appConfigStore)
+        profileStore.reconcilePriorityTierWithAppConfig(appConfigStore)
         val config = appConfigStore.load()
         val activeId = config.activeTaskProfileId.ifBlank { profileStore.activeProfileId() }
         if (activeId.isNotBlank() && profileStore.getProfile(activeId) != null) {

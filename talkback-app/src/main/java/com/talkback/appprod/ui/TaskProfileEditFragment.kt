@@ -33,6 +33,7 @@ import com.talkback.appprod.data.TaskProfileManager
 import com.talkback.core.discovery.StaticPeerConfig
 
 import com.talkback.core.model.EndpointPriority
+import com.talkback.core.model.normalized
 
 
 
@@ -109,18 +110,15 @@ class TaskProfileEditFragment : Fragment() {
         val inputRfKey = view.findViewById<EditText>(R.id.inputProfileRfKeyLabel)
         val radioNormal = view.findViewById<RadioButton>(R.id.radioPriorityNormal)
         val radioDispatch = view.findViewById<RadioButton>(R.id.radioPriorityDispatch)
-        val radioEmergency = view.findViewById<RadioButton>(R.id.radioPriorityEmergency)
-
         fun bindPriority(priority: EndpointPriority) {
-            when (priority) {
+            when (priority.normalized()) {
                 EndpointPriority.NORMAL -> radioNormal.isChecked = true
                 EndpointPriority.DISPATCH -> radioDispatch.isChecked = true
-                EndpointPriority.EMERGENCY -> radioEmergency.isChecked = true
+                else -> radioNormal.isChecked = true
             }
         }
 
         fun selectedPriority(): EndpointPriority = when {
-            radioEmergency.isChecked -> EndpointPriority.EMERGENCY
             radioDispatch.isChecked -> EndpointPriority.DISPATCH
             else -> EndpointPriority.NORMAL
         }

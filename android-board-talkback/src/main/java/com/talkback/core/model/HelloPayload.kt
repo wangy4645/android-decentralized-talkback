@@ -14,7 +14,7 @@ data class RemoteEndpointInfo(
         .put("endpointId", endpointId)
         .put("displayName", displayName)
         .put("online", online)
-        .put("priority", priority.name)
+        .put("priority", priority.normalized().name)
 
     companion object {
         fun decodeJson(json: JSONObject): RemoteEndpointInfo = RemoteEndpointInfo(
@@ -24,9 +24,7 @@ data class RemoteEndpointInfo(
             priority = parsePriority(json.optString("priority", "NORMAL"))
         )
 
-        private fun parsePriority(raw: String): EndpointPriority =
-            runCatching { EndpointPriority.valueOf(raw.trim().uppercase()) }
-                .getOrDefault(EndpointPriority.NORMAL)
+        private fun parsePriority(raw: String): EndpointPriority = parseEndpointPriority(raw)
     }
 }
 
@@ -46,7 +44,7 @@ data class FloorSnapshotDigest(
             .put("version", version)
         if (ownerKey != null) {
             json.put("ownerKey", ownerKey)
-            json.put("ownerPriority", ownerPriority.name)
+            json.put("ownerPriority", ownerPriority.normalized().name)
         } else {
             json.put("ownerKey", JSONObject.NULL)
         }
@@ -60,9 +58,7 @@ data class FloorSnapshotDigest(
             } else {
                 null
             }
-            val priority = runCatching {
-                EndpointPriority.valueOf(json.optString("ownerPriority", "NORMAL").trim().uppercase())
-            }.getOrDefault(EndpointPriority.NORMAL)
+            val priority = parseEndpointPriority(json.optString("ownerPriority", "NORMAL"))
             return FloorSnapshotDigest(
                 epoch = json.getLong("epoch"),
                 version = json.getLong("version"),
