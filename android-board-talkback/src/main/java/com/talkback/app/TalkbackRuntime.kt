@@ -20,6 +20,7 @@ import com.talkback.core.ptt.PttState
 import com.talkback.core.registry.EndpointRegistry
 import com.talkback.core.webrtc.MediaBearerScope
 import com.talkback.core.session.ChannelReadiness
+import com.talkback.core.session.SessionDisposition
 import com.talkback.core.model.SignalEnvelope
 import com.talkback.core.signaling.PeerTarget
 import com.talkback.core.sync.RemoteModuleState
@@ -613,6 +614,13 @@ class TalkbackRuntime(
 
     internal fun testLocalMemberOfChannel(channelId: String): Boolean =
         runCatching { coordinator.testLocalMemberOfChannel(channelId) }.getOrDefault(false)
+
+    internal fun testSetSessionDisposition(sessionId: String, disposition: SessionDisposition) {
+        runCatching { coordinator.testSetSessionDisposition(sessionId, disposition) }
+    }
+
+    internal fun testIsGroupSessionIdentityValid(sessionId: String): Boolean =
+        runCatching { coordinator.testIsGroupSessionIdentityValid(sessionId) }.getOrDefault(false)
 
     internal fun testActivateHangupBootstrapBarrier(channelId: String) {
         runCatching { coordinator.testActivateHangupBootstrapBarrier(channelId) }

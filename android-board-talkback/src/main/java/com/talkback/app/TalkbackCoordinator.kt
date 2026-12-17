@@ -322,6 +322,7 @@ import com.talkback.core.runtime.SessionDispositionTransitions
 import com.talkback.core.runtime.isForegroundActive
 import com.talkback.core.runtime.isForegroundSuspended
 import com.talkback.core.session.SessionDisposition
+import com.talkback.core.session.isGroupMeshIdentityValid
 import com.talkback.core.session.DefaultLocalDeviceHealthProvider
 import com.talkback.core.session.InviteState
 import com.talkback.core.session.LocalDeviceHealthProvider
@@ -4068,6 +4069,15 @@ class TalkbackCoordinator(
 
     internal fun testPendingGroupJoinCount(sessionId: String): Int = runOnCoordinatorSync {
         pendingGroupJoinsBySession[sessionId]?.size ?: 0
+    }
+
+    internal fun testSetSessionDisposition(sessionId: String, disposition: SessionDisposition) = runOnCoordinator {
+        sessions[sessionId]?.disposition = disposition
+    }
+
+    internal fun testIsGroupSessionIdentityValid(sessionId: String): Boolean = runOnCoordinatorSync {
+        val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+        isGroupSessionIdentityValid(session)
     }
 
     fun conferenceCall(
@@ -22879,7 +22889,7 @@ class TalkbackCoordinator(
     }
 
     private fun isGroupSessionIdentityValid(session: TalkbackSession): Boolean =
-        session.accepted && !session.isForegroundSuspended()
+        session.isGroupMeshIdentityValid()
 
     private fun peerCandidateBootstrapEmission(
         allModules: Set<ModuleId>,

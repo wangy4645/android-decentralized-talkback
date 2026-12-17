@@ -366,6 +366,16 @@ android {
                     "com/talkback/core/discovery/FixedDiscoveryService.kt",
                     "com/talkback/core/signaling/InMemorySignalingHub.kt",
                 ),
+            "groupSessionIdentityPr1DeskOnly" to
+                listOf(
+                    "com/talkback/core/session/GroupSessionMeshIdentityTest.kt",
+                    "com/talkback/core/session/GroupChannelAuthorityTest.kt",
+                    "com/talkback/app/GroupSessionIdentityE2IntegrationTest.kt",
+                    "com/talkback/app/UnicastPttRecoveryIntegrationTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "presenceStarDeskOnly" to
                 listOf(
                     "com/talkback/core/session/ConferencePresenceStarReadContractTest.kt",

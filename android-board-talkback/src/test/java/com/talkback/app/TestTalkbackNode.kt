@@ -14,7 +14,7 @@ import com.talkback.core.signaling.InMemorySignalingHub
 import com.talkback.core.signaling.PeerTarget
 import com.talkback.core.webrtc.WebRtcNetworkBridgeInstall
 
-internal class TestTalkbackNode(
+class TestTalkbackNode(
     context: Context,
     val moduleId: ModuleId,
     val port: Int,

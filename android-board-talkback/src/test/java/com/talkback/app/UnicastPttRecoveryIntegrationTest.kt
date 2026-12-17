@@ -3,6 +3,7 @@ package com.talkback.app
 import com.talkback.core.model.EndpointAddress
 import com.talkback.core.model.EndpointId
 import com.talkback.core.model.ModuleId
+import com.talkback.core.ptt.PttState
 import com.talkback.core.session.GroupRoomId
 import com.talkback.core.session.SessionType
 import com.talkback.core.session.UnicastCallPhase
@@ -82,7 +83,8 @@ class UnicastPttRecoveryIntegrationTest {
         assertEquals(roomId, groupSessionId)
         assertTrue(nodeM02.waitForLog { it.contains("invite accepted") })
         assertTrue(nodeM03.waitForLog { it.contains("invite accepted") })
-        Thread.sleep(1_500L)
+        connectGroupAnchorIce(nodeM01, nodeM02, nodeM03, channelId)
+        Thread.sleep(300L)
 
         val unicastId = nodeM01.runtime.call(
             nodeM01.localEndpoint,
@@ -127,6 +129,13 @@ class UnicastPttRecoveryIntegrationTest {
         assertTrue(
             nodeM01.runtime.qosSnapshotForModule("M02")?.iceState == "CONNECTED"
         )
+
+        val pttState = nodeM01.runtime.pressPtt(roomId)
+        assertTrue(
+            "pttState=$pttState logs=${nodeM01.logs.takeLast(20)}",
+            pttState == PttState.REQUEST_FLOOR || pttState == PttState.TALK
+        )
+        nodeM01.releasePtt(roomId)
     }
 
     @Test
