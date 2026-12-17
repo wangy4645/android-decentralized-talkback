@@ -101,6 +101,21 @@ class TalkbackSession(
     /** R40: generation last successfully broadcast as membership snapshot. */
     var membershipPublishedGeneration: Long = 0L
 
+    /** PR3-B: authority view of per-member floor admission (pending + active). */
+    val memberFloorAdmissionByModule: MutableMap<String, MemberFloorAdmission> = linkedMapOf()
+
+    /** PR3-B: local member floor admission state machine (not used for floor gate until B1.3). */
+    val localGroupFloorAdmission: LocalGroupFloorAdmission = LocalGroupFloorAdmission()
+
+    var lastFloorAdmissionResyncAttemptMs: Long = 0L
+    var floorAdmissionResyncBackoffMs: Long = 0L
+
+    /** Highest roster epoch accepted for floor admission facts under [floorAdmissionFactsAuthorityModuleId]. */
+    var floorAdmissionFactsEpochWatermark: Long = 0L
+
+    /** Membership authority module id bound to [floorAdmissionFactsEpochWatermark]. */
+    var floorAdmissionFactsAuthorityModuleId: String? = null
+
     fun touch() {
         lastActiveMs = System.currentTimeMillis()
     }

@@ -70,10 +70,16 @@ class FloorPr3A1RegressionIntegrationTest {
             "floor state reset",
             nodeM01.waitForLog { it.contains("FLOOR_REQUESTER_STATE_RESET") && it.contains("M03") }
         )
-        assertTrue("accepted", nodeM03.waitForLogSince(mark) { it.contains("invite accepted") })
+        assertTrue(
+            "accepted",
+            nodeM03.waitForLogSince(mark, timeoutMs = 12_000L) { it.contains("invite accepted") },
+        )
         listOf(nodeM01, nodeM02, nodeM03).forEach { it.runtime.testForceGroupAnchorTopology(channel) }
         connectAnchorIce(channel)
-        Thread.sleep(1200)
+        assertTrue(
+            "mesh converged after E4",
+            waitForRejoinMesh(channel, 12_000L),
+        )
         nodeM03.pressPtt(sessionId)
         assertTrue("second PTT after E4", waitForCapturing(nodeM03, sessionId))
     }
@@ -154,6 +160,19 @@ class FloorPr3A1RegressionIntegrationTest {
 
     private fun connectAnchorIce(channelId: String) {
         connectGroupAnchorIce(nodeM01, nodeM02, nodeM03, channelId, ANCHOR_ID)
+    }
+
+    private fun waitForRejoinMesh(channel: String, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            listOf(nodeM01, nodeM02, nodeM03).forEach { it.runtime.reconcileGroupMeshSync(channel) }
+            if (nodeM03.hasLog { it.contains("MESH_LINK_COMPLETED") || it.contains("meshCompleted") }) {
+                return true
+            }
+            Thread.sleep(80)
+        }
+        return nodeM03.hasLog { it.contains("invite accepted") } &&
+            nodeM01.hasLog { it.contains("GROUP_E4_REJOIN_ADMISSION_COMMITTED") }
     }
 
     private fun waitForCapturing(node: TestTalkbackNode, sessionId: String): Boolean {

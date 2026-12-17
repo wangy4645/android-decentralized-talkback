@@ -20,6 +20,7 @@ import com.talkback.core.ptt.PttState
 import com.talkback.core.registry.EndpointRegistry
 import com.talkback.core.webrtc.MediaBearerScope
 import com.talkback.core.session.ChannelReadiness
+import com.talkback.core.session.LocalFloorAdmissionState
 import com.talkback.core.session.SessionDisposition
 import com.talkback.core.model.SignalEnvelope
 import com.talkback.core.signaling.PeerTarget
@@ -1045,6 +1046,21 @@ class TalkbackRuntime(
 
     internal fun testSendMembershipSnapshotInvite(sessionId: String, remoteModuleId: String): Boolean =
         coordinator.testSendMembershipSnapshotInvite(sessionId, remoteModuleId)
+
+    internal fun testLocalFloorAdmissionState(sessionId: String): LocalFloorAdmissionState? =
+        coordinator.testLocalFloorAdmissionState(sessionId)
+
+    internal fun testActiveAdmissionId(sessionId: String, moduleId: String): String? =
+        coordinator.testActiveAdmissionId(sessionId, moduleId)
+
+    internal fun testConfigureSplitGroupAuthority(
+        channelId: String,
+        anchorModuleId: String,
+        floorAuthorityModuleId: String,
+    ) = coordinator.testConfigureSplitGroupAuthority(channelId, anchorModuleId, floorAuthorityModuleId)
+
+    internal fun testSetFloorAdmissionResyncDisabled(disabled: Boolean) =
+        coordinator.testSetFloorAdmissionResyncDisabled(disabled)
 
     internal fun testBootstrapAdmissionIntentState(channelId: String, moduleId: String): String? =
         coordinator.testBootstrapAdmissionIntentState(channelId, moduleId)

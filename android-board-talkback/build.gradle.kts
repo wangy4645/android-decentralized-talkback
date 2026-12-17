@@ -384,6 +384,10 @@ android {
                 ),
             "floorLifecyclePr3DeskOnly" to
                 listOf(
+                    "com/talkback/core/session/GroupFloorAdmissionSupportTest.kt",
+                    "com/talkback/core/model/MembershipSnapshotAdmissionFactsTest.kt",
+                    "com/talkback/app/FloorAdmissionB12RecoveryIntegrationTest.kt",
+                    "com/talkback/app/FloorAdmissionB12FinalIntegrationTest.kt",
                     "com/talkback/core/ptt/FloorOperationTokenRegistryTest.kt",
                     "com/talkback/core/ptt/PttStateMachineTest.kt",
                     "com/talkback/core/ptt/FloorOwnerTest.kt",
