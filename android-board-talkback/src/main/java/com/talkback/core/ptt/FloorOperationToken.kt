@@ -12,7 +12,9 @@ enum class OperationTokenValidity {
 
 data class FloorOperationIdentity(
     val sessionId: String,
-    val requesterKey: String
+    val requesterKey: String,
+    /** GROUP floor cycle; null for conference / legacy. */
+    val admissionId: String? = null,
 )
 
 data class FloorOperationToken(

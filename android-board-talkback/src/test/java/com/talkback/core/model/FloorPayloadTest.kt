@@ -49,6 +49,19 @@ class FloorPayloadTest {
     }
 
     @Test
+    fun admissionId_roundTrips_whenPresent() {
+        val grant =
+            FloorPayload(
+                floorVersion = 2L,
+                floorEpoch = 1L,
+                requesterKey = "M02-E01",
+                admissionId = "cycle-uuid",
+            )
+        val decoded = FloorPayload.decode(grant.encode())
+        assertEquals("cycle-uuid", decoded.admissionId)
+    }
+
+    @Test
     fun requestVersion_roundTrips_whenPresent() {
         val grant = FloorPayload(
             floorVersion = 8L,

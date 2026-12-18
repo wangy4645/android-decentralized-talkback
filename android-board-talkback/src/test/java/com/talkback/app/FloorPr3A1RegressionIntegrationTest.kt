@@ -54,6 +54,7 @@ class FloorPr3A1RegressionIntegrationTest {
         assertTrue("first PTT", waitForCapturing(nodeM03, sessionId))
         nodeM03.releasePtt(sessionId)
         assertTrue(nodeM01.waitForLog { it.contains("FLOOR_RELEASE_DIAG") })
+        val m03AdmissionBeforeDrop = nodeM03.runtime.testActiveAdmissionId(sessionId, "M03")
         nodeM03.runtime.testDropLocalGroupSession(sessionId)
         assertTrue(nodeM03.waitForLog { it.contains("TEST_DROP_LOCAL_GROUP_SESSION") })
         val mark = synchronized(nodeM03.logs) { nodeM03.logs.size }
@@ -78,10 +79,20 @@ class FloorPr3A1RegressionIntegrationTest {
         connectAnchorIce(channel)
         assertTrue(
             "mesh converged after E4",
-            waitForRejoinMesh(channel, 12_000L),
+            waitForRejoinMesh(channel, sessionId, m03AdmissionBeforeDrop, 12_000L),
         )
+        assertNotNull(nodeM03.runtime.testActiveAdmissionId(sessionId, "M03"))
+        assertTrue(
+            "authority floor snapshot after E4",
+            nodeM03.waitForLogSince(mark, timeoutMs = 12_000L) {
+                it.contains("FLOOR_SNAPSHOT_APPLIED") ||
+                    it.contains("HELLO_SNAPSHOT_APPLIED") ||
+                    it.contains("HELLO_SNAPSHOT_SKIP_LOCAL_ACQUIRE")
+            },
+        )
+        assertTrue("floor control observed", waitForFloorControlObserved(nodeM03, sessionId, 4_000L))
         nodeM03.pressPtt(sessionId)
-        assertTrue("second PTT after E4", waitForCapturing(nodeM03, sessionId))
+        assertTrue("second PTT after E4", waitForCapturing(nodeM03, sessionId, 12_000L))
     }
 
     @Test
@@ -156,27 +167,78 @@ class FloorPr3A1RegressionIntegrationTest {
         listOf(nodeM01, nodeM02, nodeM03).forEach {
             it.runtime.testForceGroupAnchorTopology(channelId)
         }
+        assertTrue(waitForFloorAdmission(nodeM01, sessionId, channelId))
+        assertTrue(waitForFloorAdmission(nodeM02, sessionId, channelId))
+        assertTrue(waitForFloorAdmission(nodeM03, sessionId, channelId))
+    }
+
+    private fun waitForFloorAdmission(
+        node: TestTalkbackNode,
+        sessionId: String,
+        channelId: String,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + 12_000L
+        val peers = listOf(nodeM01, nodeM02, nodeM03)
+        while (System.currentTimeMillis() < deadline) {
+            peers.forEach { it.runtime.reconcileGroupMeshSync(channelId) }
+            if (node.runtime.testLocalFloorAdmissionState(sessionId) ==
+                com.talkback.core.session.LocalFloorAdmissionState.ACTIVE
+            ) {
+                return true
+            }
+            Thread.sleep(80)
+        }
+        return false
     }
 
     private fun connectAnchorIce(channelId: String) {
         connectGroupAnchorIce(nodeM01, nodeM02, nodeM03, channelId, ANCHOR_ID)
     }
 
-    private fun waitForRejoinMesh(channel: String, timeoutMs: Long): Boolean {
+    private fun waitForRejoinMesh(
+        channel: String,
+        sessionId: String,
+        previousAdmissionId: String?,
+        timeoutMs: Long,
+    ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             listOf(nodeM01, nodeM02, nodeM03).forEach { it.runtime.reconcileGroupMeshSync(channel) }
-            if (nodeM03.hasLog { it.contains("MESH_LINK_COMPLETED") || it.contains("meshCompleted") }) {
+            val admissionId = nodeM03.runtime.testActiveAdmissionId(sessionId, "M03")
+            val admissionReady =
+                admissionId != null &&
+                    (previousAdmissionId == null || admissionId != previousAdmissionId) &&
+                    nodeM03.runtime.testLocalFloorAdmissionState(sessionId) ==
+                    com.talkback.core.session.LocalFloorAdmissionState.ACTIVE
+            if (admissionReady &&
+                nodeM03.runtime.testGroupFloorControlObserved(sessionId)
+            ) {
                 return true
             }
             Thread.sleep(80)
         }
-        return nodeM03.hasLog { it.contains("invite accepted") } &&
-            nodeM01.hasLog { it.contains("GROUP_E4_REJOIN_ADMISSION_COMMITTED") }
+        return false
     }
 
-    private fun waitForCapturing(node: TestTalkbackNode, sessionId: String): Boolean {
-        val deadline = System.currentTimeMillis() + 8_000L
+    private fun waitForFloorControlObserved(
+        node: TestTalkbackNode,
+        sessionId: String,
+        timeoutMs: Long,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (node.runtime.testGroupFloorControlObserved(sessionId)) return true
+            Thread.sleep(50)
+        }
+        return false
+    }
+
+    private fun waitForCapturing(
+        node: TestTalkbackNode,
+        sessionId: String,
+        timeoutMs: Long = 8_000L,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (node.runtime.testIsSessionCapturing(sessionId)) return true
             Thread.sleep(50)

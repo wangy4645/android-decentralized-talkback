@@ -2,8 +2,11 @@ package com.talkback.core.session
 
 import com.talkback.core.model.EndpointAddress
 import com.talkback.core.model.EndpointId
+import com.talkback.core.model.FloorSnapshotDigest
+import com.talkback.core.model.HelloPayload
 import com.talkback.core.model.ModuleId
 import com.talkback.core.ptt.FloorAdmissionId
+import com.talkback.core.session.LocalFloorAdmissionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -136,6 +139,72 @@ class GroupFloorAdmissionSupportTest {
     }
 
     @Test
+    fun cycleConflict_rejectsFactsForKnownMemberWithoutRecord() {
+        val session = groupSession(rosterEpoch = 2L)
+        GroupFloorAdmissionSupport.bindAdmissionFactsAuthority(session, "M01")
+        GroupFloorAdmissionSupport.touchAdmissionFactsEpoch(session, "M01", 2L)
+        session.groupMembers = listOf(EndpointAddress(ModuleId("M03"), EndpointId("E03")))
+        val stale = FloorAdmissionId.generate()
+        assertFalse(
+            GroupFloorAdmissionSupport.admissionFactsCompatibleWithCurrentCycle(
+                session,
+                mapOf("M03" to stale.value),
+                snapshotRosterEpoch = 1L,
+            ),
+        )
+    }
+
+    @Test
+    fun acceptSent_rejectsConflictingLocalFactInSnapshot() {
+        val session =
+            TalkbackSession(
+                "sess",
+                SessionType.GROUP,
+                EndpointAddress(ModuleId("M02"), EndpointId("E02")),
+                "CH-01",
+            )
+        val candidate = FloorAdmissionId.generate()
+        GroupFloorAdmissionSupport.onInviteReceived(session, candidate)
+        GroupFloorAdmissionSupport.onAcceptSent(session)
+        GroupFloorAdmissionSupport.touchAdmissionFactsEpoch(session, "M01", 1L)
+        val stale = FloorAdmissionId.generate()
+        assertFalse(
+            GroupFloorAdmissionSupport.admissionFactsCompatibleWithCurrentCycle(
+                session,
+                mapOf("M02" to stale.value),
+                snapshotRosterEpoch = 2L,
+            ),
+        )
+    }
+
+    @Test
+    fun cycleConflict_rejectsEntireSnapshot() {
+        val session =
+            TalkbackSession(
+                "sess",
+                SessionType.GROUP,
+                EndpointAddress(ModuleId("M02"), EndpointId("E02")),
+                "CH-01",
+            )
+        val current = FloorAdmissionId.generate()
+        GroupFloorAdmissionSupport.onInviteReceived(session, current)
+        GroupFloorAdmissionSupport.onAcceptSent(session)
+        GroupFloorAdmissionSupport.touchAdmissionFactsEpoch(session, "M01", 1L)
+        session.memberFloorAdmissionByModule.getOrPut("M02") { MemberFloorAdmission() }.activeId = current
+        val stale = FloorAdmissionId.generate()
+        val rejected =
+            GroupFloorAdmissionSupport.applyRemoteAdmissionFacts(
+                session,
+                mapOf("M02" to stale.value, "M03" to stale.value),
+                "M01",
+                "M01",
+                snapshotRosterEpoch = 2L,
+            )
+        assertTrue(rejected.rejectedCycleConflict)
+        assertEquals(current, GroupFloorAdmissionSupport.activeAdmissionId(session, "M02"))
+    }
+
+    @Test
     fun watermark_blocksFactsAfterRosterForceAlign() {
         val session = groupSession(rosterEpoch = 3L)
         val a = FloorAdmissionId.generate()
@@ -160,6 +229,63 @@ class GroupFloorAdmissionSupportTest {
             )
         assertTrue(stale.rejectedStaleEpoch)
         assertEquals(b, GroupFloorAdmissionSupport.activeAdmissionId(session, "M03"))
+    }
+
+    @Test
+    fun helloSnapshot_rejectsMismatchedTargetAdmission() {
+        val localM03 = EndpointAddress(ModuleId("M03"), EndpointId("E01"))
+        val activeId = FloorAdmissionId.generate()
+        val session =
+            TalkbackSession("sess", SessionType.GROUP, localM03, "CH-01").also {
+                it.floorAuthorityModuleId = ModuleId("M01")
+                it.rosterEpoch = 1L
+                it.localGroupFloorAdmission.state = LocalFloorAdmissionState.ACTIVE
+                it.localGroupFloorAdmission.admissionId = activeId
+            }
+        val payload =
+            HelloPayload(
+                moduleId = "M01",
+                endpoints = emptyList(),
+                channelId = "CH-01",
+                membershipSessionId = "sess",
+                membershipSessionType = SessionType.GROUP.name,
+                rosterEpoch = 1L,
+                floorSnapshot =
+                    FloorSnapshotDigest(
+                        epoch = 0L,
+                        version = 1L,
+                        ownerKey = "M01-E01",
+                        targetAdmissionId = FloorAdmissionId.generate().value,
+                    ),
+            )
+        assertFalse(
+            GroupFloorAdmissionSupport.helloFloorSnapshotCompatibleWithSession(session, payload)
+        )
+    }
+
+    @Test
+    fun helloSnapshot_rejectsStaleRosterEpoch() {
+        val session = groupSession(rosterEpoch = 3L).also {
+            it.floorAdmissionFactsEpochWatermark = 2L
+        }
+        val payload =
+            HelloPayload(
+                moduleId = "M01",
+                endpoints = emptyList(),
+                channelId = "CH-01",
+                membershipSessionId = "sess",
+                membershipSessionType = SessionType.GROUP.name,
+                rosterEpoch = 1L,
+                floorSnapshot =
+                    FloorSnapshotDigest(
+                        epoch = 0L,
+                        version = 1L,
+                        ownerKey = "M03:E01",
+                    ),
+            )
+        assertFalse(
+            GroupFloorAdmissionSupport.helloFloorSnapshotCompatibleWithSession(session, payload)
+        )
     }
 
     @Test

@@ -1053,6 +1053,13 @@ class TalkbackRuntime(
     internal fun testActiveAdmissionId(sessionId: String, moduleId: String): String? =
         coordinator.testActiveAdmissionId(sessionId, moduleId)
 
+    internal fun testGroupFloorControlObserved(sessionId: String): Boolean =
+        coordinator.testGroupFloorControlObserved(sessionId)
+
+    internal fun testRebroadcastHello() {
+        coordinator.rebroadcastHello()
+    }
+
     internal fun testConfigureSplitGroupAuthority(
         channelId: String,
         anchorModuleId: String,

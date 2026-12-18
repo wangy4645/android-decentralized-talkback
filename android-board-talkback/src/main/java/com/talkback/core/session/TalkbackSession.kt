@@ -4,6 +4,7 @@ import com.talkback.core.model.EndpointAddress
 import com.talkback.core.model.EndpointPriority
 import com.talkback.core.model.ModuleId
 import com.talkback.core.ptt.FloorOwner
+import com.talkback.core.ptt.FloorPreemptionNotice
 import com.talkback.core.ptt.FloorState
 import com.talkback.core.ptt.PttStateMachine
 import com.talkback.core.signaling.PeerTarget
@@ -49,6 +50,14 @@ class TalkbackSession(
     var rosterEpochMs: Long = System.currentTimeMillis()
     /** Monotonic membership generation; bumped only on EVICT / authority roster apply. */
     var rosterEpoch: Long = GroupMembershipSupport.INITIAL_ROSTER_EPOCH
+    /**
+     * Local floor admission id for which an authority HELLO floor snapshot has been observed.
+     * Null until the current admission cycle sees a valid authority HELLO sync.
+     */
+    var groupFloorControlObservedAdmissionId: String? = null
+    /** One-shot preempt UI payload; must not alter an active newer grant or pending request. */
+    var pendingPreemptionNotice: FloorPreemptionNotice? = null
+    var lastConsumedPreemptionNoticeKey: String? = null
     /**
      * Local in-meeting admission instance for leave-signal dedupe.
      * Meeting UUID may be reused across rejoins; each local re-admission gets a new id.

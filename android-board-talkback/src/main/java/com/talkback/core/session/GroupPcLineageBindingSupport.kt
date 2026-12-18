@@ -12,6 +12,8 @@ object GroupPcLineageBindingSupport {
         STALE,
         /** Missing / unknown wire lineage or no matching binding. */
         UNKNOWN,
+        /** LIVE binding exists but target PC generation is not available yet. */
+        PC_UNAVAILABLE,
     }
 
     data class CorrelationOutcome(
@@ -118,7 +120,9 @@ object GroupPcLineageBindingSupport {
             return CorrelationOutcome(CorrelationResult.STALE, existing)
         }
         // GPLB-L3: signalingAccepted does not fence media binding; LIVE suffices for ICE/ACCEPT.
-        val pcLineage = currentPcLineage ?: return CorrelationOutcome(CorrelationResult.STALE, existing)
+        val pcLineage =
+            currentPcLineage
+                ?: return CorrelationOutcome(CorrelationResult.PC_UNAVAILABLE, existing)
         if (existing.pcLineage != pcLineage) {
             return CorrelationOutcome(CorrelationResult.STALE, existing)
         }

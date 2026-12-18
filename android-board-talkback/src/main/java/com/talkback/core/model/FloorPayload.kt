@@ -13,7 +13,8 @@ data class FloorPayload(
     /** Observability-only correlation id; does not affect floor semantics. */
     val traceId: Long = 0L,
     /** Original PTT request sequence; present on GRANTED/DENY responses when supported. */
-    val requestVersion: Long? = null
+    val requestVersion: Long? = null,
+    val admissionId: String? = null,
 ) {
     fun encode(): String {
         val json = JSONObject()
@@ -26,6 +27,9 @@ data class FloorPayload(
         }
         if (requestVersion != null) {
             json.put("requestVersion", requestVersion)
+        }
+        if (!admissionId.isNullOrBlank()) {
+            json.put("admissionId", admissionId)
         }
         return json.toString()
     }
@@ -40,13 +44,15 @@ data class FloorPayload(
                 } else {
                     null
                 }
+                val admissionId = json.optString("admissionId", "").takeIf { it.isNotBlank() }
                 FloorPayload(
                     floorVersion = json.optLong("floorVersion", 0),
                     floorEpoch = json.optLong("floorEpoch", 0),
                     priority = parseEndpointPriority(json.optString("priority", "NORMAL")),
                     requesterKey = json.optString("requesterKey", ""),
                     traceId = json.optLong("traceId", 0L),
-                    requestVersion = requestVersion
+                    requestVersion = requestVersion,
+                    admissionId = admissionId,
                 )
             }.getOrDefault(FloorPayload(0, 0))
         }
@@ -56,13 +62,15 @@ data class FloorPayload(
             floorVersion: Long,
             floorEpoch: Long,
             priority: EndpointPriority,
-            traceId: Long = 0L
+            traceId: Long = 0L,
+            admissionId: String? = null,
         ): FloorPayload = FloorPayload(
             floorVersion = floorVersion,
             floorEpoch = floorEpoch,
             priority = priority.normalized(),
             requesterKey = requester.key,
-            traceId = traceId
+            traceId = traceId,
+            admissionId = admissionId,
         )
     }
 }

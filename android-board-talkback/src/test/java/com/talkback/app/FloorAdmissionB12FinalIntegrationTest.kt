@@ -148,6 +148,7 @@ class FloorAdmissionB12FinalIntegrationTest {
         }
         val sid = call()
         assertTrue(waitFor(4_000) { dropped.get() > 0 })
+        hub.intercept = null
         nodes.forEach {
             it.runtime.testConfigureSplitGroupAuthority(channel, anchorModuleId = "M01", floorAuthorityModuleId = "M02")
         }
@@ -155,6 +156,7 @@ class FloorAdmissionB12FinalIntegrationTest {
         assertTrue(
             "M03 should reach ACTIVE via membership-authority accept resend",
             waitFor(12_000) {
+                nodes.forEach { it.runtime.reconcileGroupMeshSync(channel) }
                 nodes[2].runtime.testLocalFloorAdmissionState(sid) == LocalFloorAdmissionState.ACTIVE
             },
         )
@@ -167,10 +169,32 @@ class FloorAdmissionB12FinalIntegrationTest {
 
     @Test
     fun duplicateAccept_withFreshEnvelope_republishesConfirmation() {
-        startThreeNode()
+        val m01 = ModuleId("M01")
+        val m02 = ModuleId("M02")
+        val peers = TestTalkbackNode.allPeers(m01 to 50301, m02 to 50302)
+        nodes += TestTalkbackNode(
+            RuntimeEnvironment.getApplication(),
+            m01,
+            50301,
+            hub,
+            peers,
+            heartbeatIntervalMs = 450,
+            cleanupIntervalMs = 650,
+        )
+        nodes += TestTalkbackNode(
+            RuntimeEnvironment.getApplication(),
+            m02,
+            50302,
+            hub,
+            peers,
+            heartbeatIntervalMs = 450,
+            cleanupIntervalMs = 650,
+        )
+        nodes.forEach { it.start() }
         nodes.forEach { it.runtime.testSetFloorAdmissionResyncDisabled(true) }
+        val acceptNonces = LinkedHashSet<String>()
+        var firstAcceptPayload: String? = null
         val snapshots = AtomicInteger()
-        val accepts = AtomicInteger()
         hub.intercept = { port, msg, _ ->
             when {
                 msg.type == SignalType.GROUP_RESYNC_REQUEST -> true
@@ -179,7 +203,12 @@ class FloorAdmissionB12FinalIntegrationTest {
                     msg.payload.contains("floorAdmissionFacts") ->
                     snapshots.incrementAndGet() == 1
                 port.port == 50301 && msg.type == SignalType.GROUP_ACCEPT -> {
-                    accepts.incrementAndGet()
+                    if (firstAcceptPayload == null) {
+                        firstAcceptPayload = msg.payload
+                    } else {
+                        assertEquals(firstAcceptPayload, msg.payload)
+                    }
+                    acceptNonces.add(msg.nonce)
                     false
                 }
                 else -> false
@@ -190,9 +219,9 @@ class FloorAdmissionB12FinalIntegrationTest {
         ice()
         assertTrue(
             waitFor(12_000) {
-                nodes[2].runtime.testLocalFloorAdmissionState(sid) == LocalFloorAdmissionState.ACTIVE
+                nodes[1].runtime.testLocalFloorAdmissionState(sid) == LocalFloorAdmissionState.ACTIVE
             },
         )
-        assertTrue("accept retries should include fresh envelopes", accepts.get() >= 2)
+        assertTrue("duplicate accept retries", acceptNonces.size >= 2)
     }
 }

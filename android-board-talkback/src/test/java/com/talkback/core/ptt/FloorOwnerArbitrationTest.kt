@@ -66,6 +66,7 @@ class FloorOwnerArbitrationTest {
         val identity = FloorOperationIdentity(sessionId, m02.key)
         val tokenVersion = owner.tokens.validTokenFor(identity)!!.version
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m02,
                 floorVersion = 8L,
@@ -86,6 +87,7 @@ class FloorOwnerArbitrationTest {
         owner.beginRequest(sessionId, m02, EndpointPriority.NORMAL, 0L, requestVersion = 2L)
         val identity = FloorOperationIdentity(sessionId, m02.key)
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m02,
                 floorVersion = 8L,

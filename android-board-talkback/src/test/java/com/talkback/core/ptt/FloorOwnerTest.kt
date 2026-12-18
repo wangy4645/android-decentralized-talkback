@@ -19,6 +19,7 @@ class FloorOwnerTest {
     fun commitGrant_passThrough_appliesRemoteGrant() {
         val owner = FloorOwner()
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m02,
                 floorVersion = 5L,
@@ -40,11 +41,13 @@ class FloorOwnerTest {
         val versionBefore = owner.floor.version()
         owner.createRequestToken("sess-1", m01, versionBefore)
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m01,
                 floorVersion = owner.floor.version(),
                 floorEpoch = owner.floor.epoch(),
                 priority = EndpointPriority.NORMAL,
+                requestVersion = versionBefore,
                 alreadyGranted = true
             ),
             requesterIntent = FloorOperationIdentity("sess-1", m01.key)
@@ -79,6 +82,7 @@ class FloorOwnerTest {
         owner.createRequestToken("sess-1", m02, version = 3L)
         owner.invalidateRequestToken(identity)
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m02,
                 floorVersion = 3L,
@@ -99,6 +103,7 @@ class FloorOwnerTest {
         val identity = FloorOperationIdentity("sess-1", m02.key)
         owner.createRequestToken("sess-1", m02, version = 6L)
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m02,
                 floorVersion = 8L,
@@ -120,6 +125,7 @@ class FloorOwnerTest {
         val identity = FloorOperationIdentity("sess-1", m02.key)
         owner.createRequestToken("sess-1", m02, version = 3L)
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m02,
                 floorVersion = 8L,

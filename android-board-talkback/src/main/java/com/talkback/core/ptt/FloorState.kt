@@ -46,6 +46,14 @@ class FloorState(
     fun snapshot(): FloorSnapshot = FloorSnapshot(owner, epoch, version)
 
     @Synchronized
+    fun restore(snapshot: FloorSnapshot, priority: EndpointPriority = EndpointPriority.NORMAL) {
+        owner = snapshot.owner
+        ownerPriority = if (snapshot.owner != null) priority else EndpointPriority.NORMAL
+        epoch = snapshot.epoch
+        version = snapshot.version
+    }
+
+    @Synchronized
     fun owner(): EndpointAddress? = owner
 
     @Synchronized

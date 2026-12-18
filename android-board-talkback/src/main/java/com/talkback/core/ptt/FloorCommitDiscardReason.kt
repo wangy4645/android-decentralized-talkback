@@ -5,5 +5,6 @@ enum class FloorCommitDiscardReason {
     TOKEN_INVALID,
     VERSION_MISMATCH,
     STALE_GRANT,
-    GRANT_CONFLICT
+    GRANT_CONFLICT,
+    ADMISSION_MISMATCH,
 }

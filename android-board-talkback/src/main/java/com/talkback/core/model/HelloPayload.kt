@@ -36,7 +36,9 @@ data class FloorSnapshotDigest(
     val epoch: Long,
     val version: Long,
     val ownerKey: String?,
-    val ownerPriority: EndpointPriority = EndpointPriority.NORMAL
+    val ownerPriority: EndpointPriority = EndpointPriority.NORMAL,
+    /** ACTIVE floor admission for the HELLO recipient; omit on legacy senders. */
+    val targetAdmissionId: String? = null,
 ) {
     fun encodeJson(): JSONObject {
         val json = JSONObject()
@@ -48,6 +50,7 @@ data class FloorSnapshotDigest(
         } else {
             json.put("ownerKey", JSONObject.NULL)
         }
+        targetAdmissionId?.takeIf { it.isNotBlank() }?.let { json.put("targetAdmissionId", it) }
         return json
     }
 
@@ -59,11 +62,14 @@ data class FloorSnapshotDigest(
                 null
             }
             val priority = parseEndpointPriority(json.optString("ownerPriority", "NORMAL"))
+            val targetAdmissionId =
+                json.optString("targetAdmissionId", "").takeIf { it.isNotBlank() }
             return FloorSnapshotDigest(
                 epoch = json.getLong("epoch"),
                 version = json.getLong("version"),
                 ownerKey = ownerKey,
-                ownerPriority = priority
+                ownerPriority = priority,
+                targetAdmissionId = targetAdmissionId,
             )
         }
     }

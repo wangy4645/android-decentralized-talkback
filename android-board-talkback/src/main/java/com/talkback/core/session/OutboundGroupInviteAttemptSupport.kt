@@ -165,4 +165,16 @@ object OutboundGroupInviteAttemptSupport {
         session.outboundGroupInviteAttemptsByRemoteModule[remoteModuleId] =
             existing.copy(terminalReason = reason)
     }
+
+    fun markTerminalIfActiveLineage(
+        session: TalkbackSession,
+        remoteModuleId: String,
+        offerLineageId: String,
+        reason: String,
+    ): Boolean {
+        val attempt = activeAttempt(session, remoteModuleId) ?: return false
+        if (attempt.offerLineageId != offerLineageId) return false
+        markTerminal(session, remoteModuleId, reason)
+        return true
+    }
 }

@@ -130,6 +130,27 @@ class FloorInvariantIntegrationTest {
         listOf(nodeM01, nodeM02, nodeM03).forEach {
             it.runtime.testForceGroupAnchorTopology(channelId)
         }
+        assertTrue(waitForFloorAdmission(nodeM02, sessionId, channelId))
+        assertTrue(waitForFloorAdmission(nodeM03, sessionId, channelId))
+    }
+
+    private fun waitForFloorAdmission(
+        node: TestTalkbackNode,
+        sessionId: String,
+        channelId: String
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + 12_000L
+        val peers = listOf(nodeM01, nodeM02, nodeM03)
+        while (System.currentTimeMillis() < deadline) {
+            peers.forEach { it.runtime.reconcileGroupMeshSync(channelId) }
+            if (node.runtime.testLocalFloorAdmissionState(sessionId) ==
+                com.talkback.core.session.LocalFloorAdmissionState.ACTIVE
+            ) {
+                return true
+            }
+            Thread.sleep(80)
+        }
+        return false
     }
 
     private fun connectAnchorIce(channelId: String) {

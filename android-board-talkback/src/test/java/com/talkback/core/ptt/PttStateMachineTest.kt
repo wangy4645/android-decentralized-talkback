@@ -37,4 +37,12 @@ class PttStateMachineTest {
         ptt.onEvent(PttEvent.Granted)
         assertEquals(PttState.IDLE, ptt.onEvent(PttEvent.RemoteHangup))
     }
+
+    @Test
+    fun rejectedFromTalk() {
+        val ptt = PttStateMachine()
+        ptt.onEvent(PttEvent.Press)
+        ptt.onEvent(PttEvent.Granted)
+        assertEquals(PttState.IDLE, ptt.onEvent(PttEvent.Rejected))
+    }
 }

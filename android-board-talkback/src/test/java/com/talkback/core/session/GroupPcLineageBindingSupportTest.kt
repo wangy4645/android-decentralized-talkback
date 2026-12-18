@@ -61,6 +61,16 @@ class GroupPcLineageBindingSupportTest {
     }
 
     @Test
+    fun gplbEg5b_liveBinding_pcUnavailable_notStale() {
+        val session = session()
+        GroupPcLineageBindingSupport.recordOffererBinding(session, "M03", "GM2", pcLineage = 2L)
+        val outcome =
+            GroupPcLineageBindingSupport.correlateWireLineage(session, "M03", "GM2", currentPcLineage = null)
+        assertEquals(GroupPcLineageBindingSupport.CorrelationResult.PC_UNAVAILABLE, outcome.result)
+        assertNotNull(outcome.binding)
+    }
+
+    @Test
     fun gplbEg5_unknownLineage_isUnknown() {
         val session = session()
         GroupPcLineageBindingSupport.recordOffererBinding(session, "M03", "GM2", pcLineage = 2L)

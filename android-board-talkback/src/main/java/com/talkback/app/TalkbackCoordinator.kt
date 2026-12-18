@@ -83,9 +83,12 @@ import com.talkback.core.ptt.FloorArbitrator
 import com.talkback.core.ptt.FloorCommitResult
 import com.talkback.core.ptt.FloorArbitrationOutcome
 import com.talkback.core.ptt.FloorGrantCompletion
+import com.talkback.core.ptt.FloorReleaseBroadcast
 import com.talkback.core.ptt.FloorRequestDecision
 import com.talkback.core.ptt.FloorGrantResult
 import com.talkback.core.ptt.FloorOperationIdentity
+import com.talkback.core.ptt.FloorPreemptionNotice
+import com.talkback.core.ptt.InboundPreemptedAction
 import com.talkback.core.ptt.FloorPriorityPolicy
 import com.talkback.core.ptt.GroupFloorController
 import com.talkback.core.ptt.SnapshotResult
@@ -1808,12 +1811,10 @@ class TalkbackCoordinator(
         return isLocalIdentity(session, owner)
     }
 
-    private fun releaseLocalFloorIfHeld(session: TalkbackSession): Boolean {
-        val owner = session.floor.owner() ?: return false
-        if (!isLocalIdentity(session, owner)) return false
-        if (!session.floor.release(owner)) return false
-        session.floorOwner.onFloorReleased(owner)
-        return true
+    private fun releaseLocalFloorIfHeld(session: TalkbackSession): FloorReleaseBroadcast? {
+        val owner = session.floor.owner() ?: return null
+        if (!isLocalIdentity(session, owner)) return null
+        return session.floorOwner.prepareLocalFloorRelease(owner)
     }
 
     private fun meshEngineFor(session: TalkbackSession, moduleId: String): WebRtcAudioEngine =
@@ -2595,6 +2596,7 @@ class TalkbackCoordinator(
     private val lastE4RejoinInviteMsByModule = ConcurrentHashMap<String, Long>()
     private val lastBootstrapAdmissionEdgeRetryMsByKey = ConcurrentHashMap<String, Long>()
     private val lastPairwiseMeshAdmissionActivationMsByKey = ConcurrentHashMap<String, Long>()
+    private val lastGplbPcUnavailableRecoveryMsByKey = ConcurrentHashMap<String, Long>()
     private val seenNoncesByModule = ConcurrentHashMap<String, MutableMap<String, Long>>()
     private val pendingMeetingStartIntentByChannel =
         ConcurrentHashMap<String, Pair<MeetingMode, Set<EndpointId>>>()
@@ -6446,6 +6448,7 @@ class TalkbackCoordinator(
             }
         }
         session.localAcquireTimedOut = false
+        clearPreemptionUiState(session)
         val currentOwner = session.floor.owner()
         log(
             "PTT_GATE ${sessionTag(session)} sid=$sessionId " +
@@ -6472,6 +6475,23 @@ class TalkbackCoordinator(
                 emitGroupTopologySnapshot(TopologySnapshotReason.PTT_BLOCKED, session)
                 return
             }
+            val floorAdmissionId = localActiveFloorAdmissionId(session)
+            if (floorAdmissionId == null) {
+                log(
+                    "PTT_GATE ${sessionTag(session)} sid=$sessionId blocked " +
+                        "reason=FLOOR_ADMISSION_NOT_ACTIVE"
+                )
+                return
+            }
+            if (!isGroupFloorControlReady(session)) {
+                log(
+                    "PTT_GATE ${sessionTag(session)} sid=$sessionId blocked " +
+                        "reason=FLOOR_CONTROL_NOT_OBSERVED " +
+                        "version=${session.floor.version()} epoch=${session.floor.epoch()} " +
+                        "observedFor=${session.groupFloorControlObservedAdmissionId ?: "null"}"
+                )
+                return
+            }
         }
         val reqState = session.ptt.onEvent(PttEvent.Press)
         if (reqState != PttState.REQUEST_FLOOR) {
@@ -6482,12 +6502,15 @@ class TalkbackCoordinator(
             return
         }
         val localIdentity = groupLocalIdentity(session)
+        val wireAdmissionId =
+            if (session.type == SessionType.GROUP) localActiveFloorAdmissionId(session) else null
         val pending = session.floorOwner.beginRequest(
             session.id,
             localIdentity,
             priority,
             session.floor.epoch(),
-            nextLocalFloorRequestVersion(session)
+            nextLocalFloorRequestVersion(session),
+            admissionId = wireAdmissionId,
         )
         val traceId = FloorTrace.nextId()
         val payload = FloorPayload.forRequest(
@@ -6495,7 +6518,8 @@ class TalkbackCoordinator(
             pending.requestVersion,
             pending.requestEpoch,
             pending.priority,
-            traceId = traceId
+            traceId = traceId,
+            admissionId = wireAdmissionId,
         ).encode()
         session.lastFloorRequestMs = System.currentTimeMillis()
         dispatchFloorRequest(session, payload, traceId)
@@ -6516,10 +6540,11 @@ class TalkbackCoordinator(
             }
         }
         session.pendingTransmit = false
+        clearPreemptionUiState(session)
         stopSessionCapture(session)
         moduleMixer.setActiveCapture(null)
-        if (state == PttState.RELEASE_FLOOR && releaseLocalFloorIfHeld(session)) {
-            broadcastFloorRelease(session)
+        if (state == PttState.RELEASE_FLOOR) {
+            releaseLocalFloorIfHeld(session)?.let { broadcastFloorRelease(session, it) }
         }
         updateSessionReceivePlayback(session, "ptt_released")
         mediaPriorityGate.onPtt(false)
@@ -8851,7 +8876,8 @@ class TalkbackCoordinator(
     /** #180-C — SDP GROUP_INVITE for canonical peer with unsatisfied pairwise obligation (offerer only). */
     private fun issuePairwiseMeshAdmissionInvite(
         session: TalkbackSession,
-        remote: EndpointAddress
+        remote: EndpointAddress,
+        gplbPcUnavailableRecovery: Boolean = false,
     ): Int {
         if (session.type != SessionType.GROUP) return 0
         val moduleId = remote.moduleId.value
@@ -8867,7 +8893,7 @@ class TalkbackCoordinator(
             log("${sessionTag(session)} Pairwise mesh invite skipped: $moduleId not discovered")
             return 0
         }
-        if (remoteSignalingInFlight(session, moduleId)) {
+        if (!gplbPcUnavailableRecovery && remoteSignalingInFlight(session, moduleId)) {
             return 0
         }
         return if (
@@ -9891,9 +9917,14 @@ class TalkbackCoordinator(
 
     internal fun testFloorRequestVersion(sessionId: String): Long? = runOnCoordinatorSync {
         val session = sessions[sessionId] ?: return@runOnCoordinatorSync null
-        session.floorOwner.tokens.lookup(
-            FloorOperationIdentity(sessionId, groupLocalIdentity(session).key)
-        )?.version
+        session.floorOwner.pendingRequest()?.requestVersion
+            ?: session.floorOwner.tokens.lookup(
+                FloorOperationIdentity(
+                    sessionId,
+                    groupLocalIdentity(session).key,
+                    localActiveFloorAdmissionId(session),
+                ),
+            )?.version
     }
 
     internal fun testInjectFloorGranted(
@@ -9904,12 +9935,18 @@ class TalkbackCoordinator(
         floorEpoch: Long = 0L,
         requestVersion: Long? = null
     ) = runOnCoordinatorSync {
+        val session = sessions[sessionId]
+        val admissionId =
+            session?.let { host ->
+                GroupFloorAdmissionSupport.activeAdmissionId(host, grantee.moduleId.value)?.value
+            }
         val payload = FloorPayload(
             floorVersion = floorVersion,
             floorEpoch = floorEpoch,
             priority = EndpointPriority.NORMAL,
             requesterKey = grantee.key,
-            requestVersion = requestVersion
+            requestVersion = requestVersion,
+            admissionId = admissionId,
         ).encode()
         handleFloorGranted(
             SignalEnvelope(
@@ -9931,12 +9968,15 @@ class TalkbackCoordinator(
         val reqState = session.ptt.onEvent(PttEvent.Press)
         if (reqState != PttState.REQUEST_FLOOR) return@runOnCoordinatorSync -1L
         val localIdentity = groupLocalIdentity(session)
+        val wireAdmissionId =
+            if (session.type == SessionType.GROUP) localActiveFloorAdmissionId(session) else null
         val pending = session.floorOwner.beginRequest(
             session.id,
             localIdentity,
             EndpointPriority.NORMAL,
             session.floor.epoch(),
-            nextLocalFloorRequestVersion(session)
+            nextLocalFloorRequestVersion(session),
+            admissionId = wireAdmissionId,
         )
         pending.requestVersion
     }
@@ -9988,22 +10028,75 @@ class TalkbackCoordinator(
 
     /** Test-only: align authority digest so governance PTT gate sees Authority READY on followers. */
     internal fun testSeedAuthorityDigestForChannel(channelId: String) = runOnCoordinatorSync {
-        sessions.values
-            .firstOrNull { it.type == SessionType.GROUP && it.channelId == channelId && it.accepted }
-            ?.let { session ->
-                val authorityId = resolveMembershipAuthorityIdForChannel(channelId)
-                    ?: session.anchorModuleId?.value
-                    ?: localModuleId.value
-                observeAuthorityDigest(
-                    channelId = channelId,
-                    authorityId = authorityId,
-                    digest = TopologyDigest.fromSession(session),
-                    source = AuthorityDigestSource.TEST_SEED,
-                    membershipContext = session.type.name,
-                    plane = MembershipAuthorityPlane.GROUP,
-                    sessionFamilyId = session.id
-                )
+        val authorityId =
+            resolveMembershipAuthorityIdForChannel(channelId)
+                ?: localModuleId.value
+        val templateSession =
+            sessions.values.firstOrNull { session ->
+                session.type == SessionType.GROUP &&
+                    session.channelId == channelId &&
+                    session.accepted &&
+                    (session.floorAuthorityModuleId?.value == authorityId ||
+                        session.initiatorModuleId?.value == authorityId)
             }
+                ?: sessions.values.firstOrNull {
+                    it.type == SessionType.GROUP && it.channelId == channelId && it.accepted
+                }
+        templateSession?.let { session ->
+            observeAuthorityDigest(
+                channelId = channelId,
+                authorityId = authorityId,
+                digest = TopologyDigest.fromSession(session),
+                source = AuthorityDigestSource.TEST_SEED,
+                membershipContext = session.type.name,
+                plane = MembershipAuthorityPlane.GROUP,
+                sessionFamilyId = session.id
+            )
+        }
+    }
+
+    private fun isGroupFloorControlReady(session: TalkbackSession): Boolean {
+        if (session.type != SessionType.GROUP) return true
+        if (GroupFloorController.isFloorAuthority(session, localModuleId.value)) return true
+        val activeAdmission = localActiveFloorAdmissionId(session) ?: return false
+        return session.groupFloorControlObservedAdmissionId == activeAdmission
+    }
+
+    private fun markGroupFloorControlObservedFromAuthorityHello(
+        session: TalkbackSession,
+        authorityModuleId: String,
+        result: SnapshotResult,
+    ) {
+        if (!GroupFloorController.isSignalFromFloorAuthority(
+                session,
+                EndpointAddress(ModuleId(authorityModuleId), EndpointId("E01")),
+            )
+        ) {
+            return
+        }
+        when (result) {
+            SnapshotResult.UNCHANGED,
+            SnapshotResult.UPDATED,
+            SnapshotResult.OWNER_CHANGED -> {
+                localActiveFloorAdmissionId(session)?.let {
+                    session.groupFloorControlObservedAdmissionId = it
+                }
+            }
+            SnapshotResult.DEFERRED,
+            SnapshotResult.IGNORED_OLD_EPOCH -> Unit
+        }
+    }
+
+    private fun clearLocalFloorControlAndPreemption(session: TalkbackSession) {
+        session.groupFloorControlObservedAdmissionId = null
+        session.pendingPreemptionNotice = null
+        session.lastConsumedPreemptionNoticeKey = null
+        session.localFloorPreempted = false
+    }
+
+    private fun clearPreemptionUiState(session: TalkbackSession) {
+        session.pendingPreemptionNotice = null
+        session.localFloorPreempted = false
     }
 
     /** Test-only: seed a duplicate local GROUP session that wins session-authority over an incoming invite. */
@@ -10617,6 +10710,11 @@ class TalkbackCoordinator(
                 ?.value
         }
 
+    internal fun testGroupFloorControlObserved(sessionId: String): Boolean =
+        runOnCoordinatorSync {
+            sessions[sessionId]?.let { isGroupFloorControlReady(it) } == true
+        }
+
     internal fun testConfigureSplitGroupAuthority(
         channelId: String,
         anchorModuleId: String,
@@ -10627,6 +10725,7 @@ class TalkbackCoordinator(
             .forEach { session ->
                 session.anchorModuleId = ModuleId(anchorModuleId)
                 session.floorAuthorityModuleId = ModuleId(floorAuthorityModuleId)
+                clearLocalFloorControlAndPreemption(session)
             }
     }
 
@@ -11629,6 +11728,16 @@ class TalkbackCoordinator(
         sessions.values
             .filter { it.type == SessionType.GROUP && it.accepted && it.channelId == channelId }
             .forEach { session ->
+                if (!GroupFloorAdmissionSupport.helloFloorSnapshotCompatibleWithSession(session, payload)) {
+                    log(
+                        "HELLO_FLOOR_SNAPSHOT_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                            "from=${payload.moduleId} channel=$channelId " +
+                            "wireRoster=${payload.rosterEpoch} localRoster=${session.rosterEpoch} " +
+                            "membershipSession=${payload.membershipSessionId ?: "null"} " +
+                            "reason=STALE_MEMBERSHIP_CYCLE"
+                    )
+                    return@forEach
+                }
                 val localEpochBefore = session.floor.epoch()
                 val result = GroupFloorController.applyAuthorityFloorSnapshot(
                     session = session,
@@ -11664,10 +11773,21 @@ class TalkbackCoordinator(
                             "epoch=${digest.epoch} version=${digest.version} " +
                             "reason=membership_not_converged"
                     )
-                    SnapshotResult.UNCHANGED,
+                    SnapshotResult.UNCHANGED -> {
+                        markGroupFloorControlObservedFromAuthorityHello(
+                            session,
+                            payload.moduleId,
+                            result,
+                        )
+                    }
                     SnapshotResult.IGNORED_OLD_EPOCH -> Unit
                     SnapshotResult.UPDATED,
                     SnapshotResult.OWNER_CHANGED -> {
+                        markGroupFloorControlObservedFromAuthorityHello(
+                            session,
+                            payload.moduleId,
+                            result,
+                        )
                         log(
                             "FLOOR_SNAPSHOT_APPLIED ${sessionTag(session)} sid=${session.id} " +
                                 "from=${payload.moduleId} result=$result " +
@@ -11687,12 +11807,7 @@ class TalkbackCoordinator(
                                 )
                             }
                         } else if (session.floor.owner() != null && !isLocalFloorHolder(session)) {
-                            acquireReleaseWatchdog.onFloorLost(session.id)
-                            if (session.ptt.state == PttState.TALK || session.pendingTransmit) {
-                                session.ptt.onEvent(PttEvent.Release)
-                                session.pendingTransmit = false
-                                stopSessionCapture(session)
-                            }
+                            onLocalFloorLost(session, preempted = false)
                         }
                     }
                 }
@@ -14928,6 +15043,20 @@ class TalkbackCoordinator(
                 )
             )
             if (correlation.result != GroupPcLineageBindingSupport.CorrelationResult.CURRENT) {
+                if (correlation.result ==
+                    GroupPcLineageBindingSupport.CorrelationResult.PC_UNAVAILABLE &&
+                    admissionVerdict != null &&
+                    isMembershipAuthority(session) &&
+                    maybeRecoverGplbPcForPendingAdmission(
+                        session,
+                        moduleId,
+                        parsed,
+                        admissionVerdict,
+                    )
+                ) {
+                    exitReason = "GPLB_ACCEPT_PC_UNAVAILABLE_RECOVERY"
+                    return
+                }
                 log(
                     GroupPcLineageBindingLog.acceptFenced(
                         session.id,
@@ -15806,7 +15935,7 @@ class TalkbackCoordinator(
             return
         }
         val requester = signal.from
-        val identity = FloorOperationIdentity(session.id, requester.key)
+        val identity = inboundFloorOperationIdentity(session, requester.key, floorPayload)
         if (session.floorOwner.isRequestWithdrawn(identity, floorPayload.floorVersion)) {
             FloorTrace.requestDropped(
                 traceId,
@@ -15829,18 +15958,69 @@ class TalkbackCoordinator(
         if (!session.type.usesFloorControl()) return
         if (!GroupFloorController.shouldProcessFloorRequest(session, localModuleId.value)) return
         val requester = signal.from
-        val identity = FloorOperationIdentity(session.id, requester.key)
-        session.floorOwner.recordRequestWithdrawal(identity, floorPayload.floorVersion)
-        log(
-            "FLOOR_REQUEST_CANCEL ${sessionTag(session)} sid=${session.id} " +
-                "from=${requester.key} version=${floorPayload.floorVersion}"
-        )
-        if (session.floor.owner() == requester) {
-            if (session.floor.release(requester)) {
-                session.floorOwner.onFloorReleased(requester)
-                broadcastFloorRelease(session)
+        val identity = inboundFloorOperationIdentity(session, requester.key, floorPayload)
+        val requestVersion = floorPayload.requestVersion ?: floorPayload.floorVersion
+        if (session.type == SessionType.GROUP) {
+            val wireAdmissionId = floorPayload.admissionId?.takeIf { it.isNotBlank() }
+            if (wireAdmissionId == null ||
+                !groupRequesterFloorAdmissionActive(session, requester.moduleId.value, floorPayload)
+            ) {
+                log(
+                    "FLOOR_REQUEST_CANCEL_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                        "from=${requester.key} reason=ADMISSION_MISMATCH"
+                )
+                return
             }
         }
+        session.floorOwner.recordRequestWithdrawal(identity, requestVersion)
+        log(
+            "FLOOR_REQUEST_CANCEL ${sessionTag(session)} sid=${session.id} " +
+                "from=${requester.key} version=$requestVersion " +
+                "admissionId=${floorPayload.admissionId ?: "null"}"
+        )
+        if (session.floorOwner.shouldReleaseFloorForCancel(identity, requestVersion, requester)) {
+            session.floorOwner.prepareLocalFloorRelease(requester)?.let { broadcastFloorRelease(session, it) }
+        }
+    }
+
+    private fun localActiveFloorAdmissionId(session: TalkbackSession): String? =
+        GroupFloorAdmissionSupport.localActiveAdmissionId(session)?.value
+
+    private fun inboundFloorOperationIdentity(
+        session: TalkbackSession,
+        requesterKey: String,
+        payload: FloorPayload,
+    ): FloorOperationIdentity =
+        FloorOperationIdentity(session.id, requesterKey, payload.admissionId?.takeIf { it.isNotBlank() })
+
+    private fun floorOperationIdentity(
+        session: TalkbackSession,
+        requesterKey: String,
+        payload: FloorPayload,
+    ): FloorOperationIdentity {
+        val wire = payload.admissionId?.takeIf { it.isNotBlank() }
+        val admissionId =
+            wire
+                ?: if (session.type == SessionType.GROUP &&
+                    requesterKey == groupLocalIdentity(session).key
+                ) {
+                    localActiveFloorAdmissionId(session)
+                } else {
+                    null
+                }
+        return FloorOperationIdentity(session.id, requesterKey, admissionId)
+    }
+
+    private fun groupRequesterFloorAdmissionActive(
+        session: TalkbackSession,
+        requesterModuleId: String,
+        payload: FloorPayload,
+    ): Boolean {
+        if (session.type != SessionType.GROUP) return true
+        val wire = payload.admissionId?.takeIf { it.isNotBlank() } ?: return false
+        val active =
+            GroupFloorAdmissionSupport.activeAdmissionId(session, requesterModuleId)?.value
+        return active != null && active == wire
     }
 
     private fun processFloorArbitration(
@@ -15866,6 +16046,22 @@ class TalkbackCoordinator(
             )
             return
         }
+        if (!groupRequesterFloorAdmissionActive(session, requester.moduleId.value, floorPayload)) {
+            FloorTrace.requestDropped(
+                traceId,
+                session.id,
+                "FLOOR_ADMISSION_MISMATCH",
+                mapOf(
+                    "requester" to requester.key,
+                    "wireAdmissionId" to (floorPayload.admissionId ?: "null"),
+                ),
+            )
+            log(
+                "FLOOR_DROP reason=FLOOR_ADMISSION_MISMATCH ${sessionTag(session)} sid=${session.id} " +
+                    "requester=${requester.key} wire=${floorPayload.admissionId ?: "null"}"
+            )
+            return
+        }
         val effectivePriority = resolveRegisteredPriority(requester, floorPayload.priority)
         if (effectivePriority != floorPayload.priority) {
             log(
@@ -15877,6 +16073,13 @@ class TalkbackCoordinator(
         val localVersionBefore = session.floor.version()
         val memberPresent = GroupFloorController.resolveFloorOwner(session, requester.key) != null
         val isLocalRequester = isLocalIdentity(session, requester)
+        val arbIdentity =
+            FloorOperationIdentity(
+                session.id,
+                requester.key,
+                floorPayload.admissionId?.takeIf { it.isNotBlank() },
+            )
+        val arbitrationRollback = session.floorOwner.captureArbitrationRollbackSnapshot(arbIdentity)
         val outcome = session.floorOwner.arbitrateRequest(
             sessionId = session.id,
             requester = requester,
@@ -15887,7 +16090,8 @@ class TalkbackCoordinator(
             effectivePriority = effectivePriority,
             requestTsMs = signal.timestampMs,
             arbitrator = floorArbitrator,
-            isLocalRequester = isLocalRequester
+            isLocalRequester = isLocalRequester,
+            admissionId = floorPayload.admissionId,
         )
         val traceResult = when (outcome) {
             is FloorArbitrationOutcome.FreshGrant -> outcome.grantResult.name
@@ -15932,13 +16136,11 @@ class TalkbackCoordinator(
                     outcome.decision.effectivePriority,
                     floorAlreadyGranted = true,
                     traceId = traceId,
-                    requestVersion = outcome.decision.requestVersion
+                    requestVersion = outcome.decision.requestVersion,
+                    wireAdmissionId = outcome.decision.admissionId,
                 )
                 if (!committed) {
-                    if (session.floor.owner() == canonicalRequester) {
-                        session.floor.release(canonicalRequester)
-                        session.floorOwner.onFloorReleased(canonicalRequester)
-                    }
+                    session.floorOwner.rollbackArbitration(arbitrationRollback)
                     log(
                         "GRANT_BROADCAST_ABORT ${sessionTag(session)} requester=${requester.key} " +
                             "reason=LOCAL_COMMIT_FAILED"
@@ -15950,12 +16152,14 @@ class TalkbackCoordinator(
                     outcome.previousOwner != null &&
                     outcome.previousOwner != canonicalRequester
                 ) {
-                    replyFloorToSession(
-                        session,
-                        SignalType.FLOOR_PREEMPTED,
-                        grantPayload,
-                        outcome.previousOwner
-                    )
+                    outcome.preemptedGrant?.let { preemptedDecision ->
+                        replyFloorToSession(
+                            session,
+                            SignalType.FLOOR_PREEMPTED,
+                            floorPreemptedPayload(preemptedDecision, traceId),
+                            outcome.previousOwner,
+                        )
+                    }
                 }
             }
             is FloorArbitrationOutcome.ResendGrant -> {
@@ -16003,7 +16207,19 @@ class TalkbackCoordinator(
             priority = decision.effectivePriority,
             requesterKey = decision.ownerKey ?: "",
             traceId = traceId,
-            requestVersion = decision.requestVersion
+            requestVersion = decision.requestVersion,
+            admissionId = decision.admissionId,
+        ).encode()
+
+    private fun floorPreemptedPayload(preempted: FloorRequestDecision, traceId: Long): String =
+        FloorPayload(
+            floorVersion = preempted.floorVersion,
+            floorEpoch = preempted.floorEpoch,
+            priority = preempted.effectivePriority,
+            requesterKey = preempted.requesterKey,
+            traceId = traceId,
+            requestVersion = preempted.requestVersion,
+            admissionId = preempted.admissionId,
         ).encode()
 
     private fun resolveRegisteredPriority(
@@ -16080,6 +16296,49 @@ class TalkbackCoordinator(
                 )
                 return
             }
+            val wireAdmissionId = floorPayload.admissionId?.takeIf { it.isNotBlank() }
+            if (wireAdmissionId == null) {
+                FloorTrace.grantDropped(traceId, session.id, "MISSING_ADMISSION_ID", emptyMap())
+                log(
+                    "GRANT_DROP reason=MISSING_ADMISSION_ID ${sessionTag(session)} sid=${session.id} " +
+                        "requester=${owner.key}"
+                )
+                return
+            }
+            val activeWire =
+                if (isLocalIdentity(session, owner)) {
+                    localActiveFloorAdmissionId(session)
+                        ?: GroupFloorAdmissionSupport.localAdmissionCandidateId(session)?.value
+                } else {
+                    GroupFloorAdmissionSupport.activeAdmissionId(session, owner.moduleId.value)?.value
+                }
+            val admissionMismatch =
+                if (isLocalIdentity(session, owner)) {
+                    activeWire == null || activeWire != wireAdmissionId
+                } else {
+                    activeWire != null && activeWire != wireAdmissionId
+                }
+            if (admissionMismatch) {
+                FloorTrace.grantDropped(
+                    traceId,
+                    session.id,
+                    "ADMISSION_CYCLE_MISMATCH",
+                    mapOf("wire" to wireAdmissionId, "active" to (activeWire ?: "null")),
+                )
+                log(
+                    "GRANT_DROP reason=ADMISSION_CYCLE_MISMATCH ${sessionTag(session)} sid=${session.id} " +
+                        "requester=${owner.key} wire=$wireAdmissionId active=${activeWire ?: "null"}"
+                )
+                return
+            }
+            if (floorPayload.requestVersion == null) {
+                FloorTrace.grantDropped(traceId, session.id, "MISSING_REQUEST_VERSION", emptyMap())
+                log(
+                    "GRANT_DROP reason=MISSING_REQUEST_VERSION ${sessionTag(session)} sid=${session.id} " +
+                        "requester=${owner.key}"
+                )
+                return
+            }
             applyFloorGrant(
                 session,
                 owner,
@@ -16089,7 +16348,8 @@ class TalkbackCoordinator(
                 floorAlreadyGranted = false,
                 traceId = traceId,
                 grantFrom = signal.from.key,
-                requestVersion = floorPayload.requestVersion
+                requestVersion = floorPayload.requestVersion,
+                wireAdmissionId = wireAdmissionId,
             )
         } else {
             FloorTrace.grantDropped(
@@ -16114,23 +16374,33 @@ class TalkbackCoordinator(
         floorAlreadyGranted: Boolean,
         traceId: Long = 0L,
         grantFrom: String? = null,
-        requestVersion: Long? = null
+        requestVersion: Long? = null,
+        wireAdmissionId: String? = null,
     ): Boolean {
         if (session.type != SessionType.GROUP) return false
+        val grantAdmissionId = wireAdmissionId?.takeIf { it.isNotBlank() }
+        if (grantAdmissionId == null) {
+            log(
+                "GRANT_DROP reason=MISSING_ADMISSION_ID ${sessionTag(session)} sid=${session.id} " +
+                    "owner=${owner.key}"
+            )
+            return false
+        }
         val completion = FloorGrantCompletion(
             owner = owner,
             floorVersion = floorVersion,
             floorEpoch = floorEpoch,
             priority = priority,
             requestVersion = requestVersion,
+            admissionId = grantAdmissionId,
             alreadyGranted = floorAlreadyGranted
         )
         val requesterIntent = if (isLocalIdentity(session, owner)) {
-            FloorOperationIdentity(session.id, owner.key)
+            FloorOperationIdentity(session.id, owner.key, grantAdmissionId)
         } else {
             null
         }
-        val outcome = session.floorOwner.commitGrant(completion, requesterIntent)
+        val outcome = session.floorOwner.commitGrant(session.id, completion, requesterIntent)
         if (outcome.result == FloorCommitResult.DISCARDED) {
             val reason = requireNotNull(outcome.discardReason)
             FloorTrace.completionDiscarded(
@@ -16150,10 +16420,7 @@ class TalkbackCoordinator(
         if (isLocalIdentity(session, owner)) {
             onLocalProtocolFloorAcquired(session)
         } else {
-            acquireReleaseWatchdog.onFloorLost(session.id)
-            session.ptt.onEvent(PttEvent.Release)
-            session.pendingTransmit = false
-            stopSessionCapture(session)
+            onLocalFloorLost(session, preempted = false)
         }
         syncProgramRelay(session)
         updateSessionReceivePlayback(session)
@@ -16192,34 +16459,174 @@ class TalkbackCoordinator(
     private fun handleFloorDeny(signal: SignalEnvelope) {
         val session = sessions[signal.sessionId] ?: return
         if (!session.type.usesFloorControl()) return
-        if (signal.to != null && isLocalIdentity(session, signal.to)) {
-            session.ptt.onEvent(PttEvent.Rejected)
-            session.pendingTransmit = false
-            acquireReleaseWatchdog.onFloorLost(session.id)
-            stopSessionCapture(session)
+        if (session.type == SessionType.GROUP &&
+            !GroupFloorController.isSignalFromFloorAuthority(session, signal.from)
+        ) {
+            log(
+                "FLOOR_DENY_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                    "reason=NOT_AUTHORITY from=${signal.from.key}"
+            )
+            return
         }
+        val to = signal.to ?: return
+        if (!isLocalIdentity(session, to)) return
+        val floorPayload = FloorPayload.decode(signal.payload)
+        val identity = inboundFloorOperationIdentity(session, to.key, floorPayload)
+        if (!session.floorOwner.applyInboundDeny(identity, floorPayload.requestVersion)) {
+            log(
+                "FLOOR_DENY_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                    "requestVersion=${floorPayload.requestVersion} admissionId=${floorPayload.admissionId ?: "null"}"
+            )
+            return
+        }
+        session.ptt.onEvent(PttEvent.Rejected)
+        session.pendingTransmit = false
+        acquireReleaseWatchdog.onFloorLost(session.id)
+        stopSessionCapture(session)
     }
 
     private fun handleFloorPreempted(signal: SignalEnvelope) {
         val session = sessions[signal.sessionId] ?: return
         if (!session.type.usesFloorControl()) return
+        if (session.type == SessionType.GROUP &&
+            !GroupFloorController.isSignalFromFloorAuthority(session, signal.from)
+        ) {
+            log(
+                "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                    "reason=NOT_AUTHORITY from=${signal.from.key}"
+            )
+            return
+        }
         val to = signal.to ?: return
         if (!isLocalIdentity(session, to)) return
-        session.ptt.onEvent(PttEvent.Rejected)
-        session.pendingTransmit = false
-        acquireReleaseWatchdog.onFloorLost(session.id)
-        stopSessionCapture(session)
-        session.localFloorPreempted = true
+        val floorPayload = FloorPayload.decode(signal.payload)
+        if (floorPayload.admissionId.isNullOrBlank()) {
+            log(
+                "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                    "target=${to.key} reason=MISSING_ADMISSION_ID"
+            )
+            return
+        }
+        if (floorPayload.requestVersion == null) {
+            log(
+                "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                    "target=${to.key} reason=MISSING_REQUEST_VERSION"
+            )
+            return
+        }
+        val identity = inboundFloorOperationIdentity(session, to.key, floorPayload)
+        when (
+            session.floorOwner.inboundPreemptedAction(
+                identity,
+                floorPayload.requestVersion,
+                to.key,
+            )
+        ) {
+            InboundPreemptedAction.IGNORE -> {
+                log(
+                    "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                        "target=${to.key} admissionId=${floorPayload.admissionId} " +
+                        "requestVersion=${floorPayload.requestVersion}"
+                )
+            }
+            InboundPreemptedAction.REVOKE_PENDING -> {
+                if (
+                    session.floorOwner.revokePendingRequestForPreempt(
+                        identity,
+                        floorPayload.requestVersion!!,
+                    )
+                ) {
+                    session.pendingTransmit = false
+                    acquireReleaseWatchdog.onFloorLost(session.id)
+                    stopSessionCapture(session)
+                    session.ptt.onEvent(PttEvent.Rejected)
+                    clearPreemptionUiState(session)
+                    log(
+                        "FLOOR_PREEMPTED_REVOKED_PENDING ${sessionTag(session)} sid=${session.id} " +
+                            "target=${to.key} requestVersion=${floorPayload.requestVersion}"
+                    )
+                } else {
+                    log(
+                        "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                            "target=${to.key} reason=REVOKE_PENDING_MISMATCH"
+                    )
+                }
+            }
+            InboundPreemptedAction.LOSE_HOLDER -> {
+                val noticeKey =
+                    FloorPreemptionNotice(
+                        requesterKey = to.key,
+                        admissionId = floorPayload.admissionId!!,
+                        requestVersion = floorPayload.requestVersion!!,
+                    ).noticeKey()
+                if (session.lastConsumedPreemptionNoticeKey == noticeKey) {
+                    log(
+                        "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                            "target=${to.key} reason=DUPLICATE_NOTICE"
+                    )
+                    return
+                }
+                session.pendingPreemptionNotice = null
+                session.lastConsumedPreemptionNoticeKey = noticeKey
+                onLocalFloorLost(session, preempted = true)
+            }
+            InboundPreemptedAction.EMIT_NOTICE_ONLY -> {
+                val notice =
+                    FloorPreemptionNotice(
+                        requesterKey = to.key,
+                        admissionId = floorPayload.admissionId!!,
+                        requestVersion = floorPayload.requestVersion!!,
+                    )
+                val noticeKey = notice.noticeKey()
+                if (session.lastConsumedPreemptionNoticeKey == noticeKey) {
+                    log(
+                        "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                            "target=${to.key} reason=DUPLICATE_NOTICE"
+                    )
+                    return
+                }
+                session.pendingPreemptionNotice = notice
+                session.localFloorPreempted = true
+                session.lastConsumedPreemptionNoticeKey = noticeKey
+            }
+        }
     }
 
     private fun handleFloorRelease(signal: SignalEnvelope) {
         val session = sessions[signal.sessionId] ?: return
         if (!session.type.usesFloorControl()) return
+        val floorPayload = FloorPayload.decode(signal.payload)
+        val holderKey = floorPayload.requesterKey?.takeIf { it.isNotBlank() } ?: signal.from.key
+        val authorityProxyRelease =
+            session.type == SessionType.GROUP &&
+                holderKey != signal.from.key &&
+                GroupFloorController.isSignalFromFloorAuthority(session, signal.from)
+        val identity = inboundFloorOperationIdentity(session, holderKey, floorPayload)
+        if (session.type == SessionType.GROUP &&
+            !session.floorOwner.shouldApplyInboundRelease(
+                identity,
+                holderKey,
+                signal.from.key,
+                authorityProxyRelease,
+                floorPayload.floorVersion,
+                floorPayload.floorEpoch,
+            )
+        ) {
+            log(
+                "FLOOR_RELEASE_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                    "from=${signal.from.key} holder=$holderKey version=${floorPayload.floorVersion} " +
+                    "admissionId=${floorPayload.admissionId ?: "null"} proxy=$authorityProxyRelease"
+            )
+            return
+        }
+        val holder =
+            GroupFloorController.resolveFloorOwner(session, holderKey)
+                ?: if (signal.from.key == holderKey) signal.from else return
         val oldOwner = session.floor.owner()
         val versionBefore = session.floor.version()
         val epochBefore = session.floor.epoch()
-        val fromMatchesOwner = oldOwner != null && oldOwner == signal.from
-        val released = session.floor.release(signal.from)
+        val fromMatchesOwner = oldOwner != null && oldOwner.key == holderKey
+        val released = session.floor.release(holder)
         val newOwner = session.floor.owner()
         log(
             "FLOOR_RELEASE_DIAG ${sessionTag(session)} sid=${session.id} " +
@@ -16229,7 +16636,7 @@ class TalkbackCoordinator(
                 "newOwner=${newOwner?.key ?: "null"} " +
                 "version=$versionBefore->${session.floor.version()} epoch=$epochBefore"
         )
-        if (isLocalIdentity(session, signal.from)) {
+        if (isLocalIdentity(session, holder)) {
             session.ptt.onEvent(PttEvent.Release)
         }
         acquireReleaseWatchdog.onFloorLost(session.id)
@@ -17533,11 +17940,14 @@ class TalkbackCoordinator(
     private fun dispatchFloorRequestCancel(session: TalkbackSession, requestVersion: Long) {
         if (!session.type.usesFloorControl()) return
         val localIdentity = groupLocalIdentity(session)
+        val wireAdmissionId =
+            if (session.type == SessionType.GROUP) localActiveFloorAdmissionId(session) else null
         val payload = FloorPayload.forRequest(
             localIdentity,
             requestVersion,
             session.floor.epoch(),
-            EndpointPriority.NORMAL
+            EndpointPriority.NORMAL,
+            admissionId = wireAdmissionId,
         ).encode()
         if (GroupFloorController.isFloorAuthority(session, localModuleId.value)) {
             handleFloorRequestCancel(syntheticFloorRequestCancel(session, payload))
@@ -18280,8 +18690,14 @@ class TalkbackCoordinator(
         }, delayMs)
     }
 
-    private fun broadcastFloorRelease(session: TalkbackSession) {
-        val payload = FloorPayload(session.floor.version(), session.floor.epoch()).encode()
+    private fun broadcastFloorRelease(session: TalkbackSession, release: FloorReleaseBroadcast) {
+        val payload =
+            FloorPayload(
+                floorVersion = release.floorVersionAfterRelease,
+                floorEpoch = release.floorEpochAfterRelease,
+                requesterKey = release.requesterKey,
+                admissionId = release.admissionId,
+            ).encode()
         targetsForSession(session).forEach { (peer, remote) ->
             sendSignal(
                 peer,
@@ -19169,6 +19585,65 @@ class TalkbackCoordinator(
         return payloadBase.copy(admissionId = wire)
     }
 
+    private fun maybeRecoverGplbPcForPendingAdmission(
+        session: TalkbackSession,
+        remoteModuleId: String,
+        parsed: GroupPcLineageWire.GroupAcceptParse,
+        admissionVerdict: GroupAcceptAdmissionResult,
+    ): Boolean {
+        val echoed = FloorAdmissionId.parse(parsed.admissionId) ?: return false
+        when (admissionVerdict) {
+            GroupAcceptAdmissionResult.REJECTED_MISMATCH,
+            GroupAcceptAdmissionResult.REJECTED_MISSING_ECHO,
+            GroupAcceptAdmissionResult.REJECTED_NO_PENDING -> return false
+            GroupAcceptAdmissionResult.ACTIVATED,
+            GroupAcceptAdmissionResult.IDEMPOTENT_ACTIVE -> Unit
+        }
+        val record = session.memberFloorAdmissionByModule[remoteModuleId] ?: return false
+        val pendingMatches =
+            record.pendingId == echoed ||
+                record.activeId == echoed && admissionVerdict == GroupAcceptAdmissionResult.IDEMPOTENT_ACTIVE
+        if (!pendingMatches) return false
+        val recoveryKey = "${session.id}|$remoteModuleId"
+        val nowMs = System.currentTimeMillis()
+        val lastMs = lastGplbPcUnavailableRecoveryMsByKey[recoveryKey] ?: 0L
+        if (nowMs - lastMs < 2_000L) return false
+        val remote =
+            session.groupMembers.find { it.moduleId.value == remoteModuleId }
+                ?: session.pendingInviteeEndpoints[remoteModuleId]
+                ?: return false
+        val wireLineage = parsed.offerLineageId
+        OutboundGroupInviteAttemptSupport.markTerminalIfActiveLineage(
+            session,
+            remoteModuleId,
+            wireLineage,
+            "GPLB_PC_UNAVAILABLE",
+        )
+        if (edgeLinkOwnsNegotiation(session, remoteModuleId)) {
+            val channelId = session.channelId ?: return false
+            val key = EdgeKey(channelId, remoteModuleId)
+            val gen = edgeLinkGeneration(remoteModuleId)
+            val actions = mutableListOf<EdgeAction>()
+            actions += edgeLinkShadow.onFact(key, EdgeFact.ReofferRequested(gen))
+            logEdgeLinkShadowActions(actions, "GPLB_PC_UNAVAILABLE")
+            lastGplbPcUnavailableRecoveryMsByKey[recoveryKey] = nowMs
+            log(
+                "${sessionTag(session)} GPLB_PC_UNAVAILABLE_RECOVERY peer=$remoteModuleId " +
+                    "offerLineage=$wireLineage admissionId=${echoed.value} path=EDGE_LINK"
+            )
+            return actions.isNotEmpty()
+        }
+        if (issuePairwiseMeshAdmissionInvite(session, remote, gplbPcUnavailableRecovery = true) <= 0) {
+            return false
+        }
+        lastGplbPcUnavailableRecoveryMsByKey[recoveryKey] = nowMs
+        log(
+            "${sessionTag(session)} GPLB_PC_UNAVAILABLE_RECOVERY peer=$remoteModuleId " +
+                "offerLineage=$wireLineage admissionId=${echoed.value} path=PAIRWISE_INVITE"
+        )
+        return true
+    }
+
     private fun evaluateInboundGroupAcceptAdmission(
         session: TalkbackSession,
         moduleId: String,
@@ -19369,6 +19844,21 @@ class TalkbackCoordinator(
             )
             return true
         }
+        if (session.type == SessionType.GROUP &&
+            snapshot.floorAdmissionFactsByModuleId.isNotEmpty() &&
+            !GroupFloorAdmissionSupport.admissionFactsCompatibleWithCurrentCycle(
+                session,
+                snapshot.floorAdmissionFactsByModuleId,
+                snapshot.rosterEpoch,
+            )
+        ) {
+            log(
+                "${sessionTag(session)} membershipSnapshotRejected " +
+                    "reason=ADMISSION_CYCLE_CONFLICT remoteEpoch=${snapshot.rosterEpoch} " +
+                    "from=${caller.moduleId.value}"
+            )
+            return true
+        }
         rememberSignalPeer(caller.moduleId.value, fromPeer)
         session.remotePeersByModule[caller.moduleId.value] = fromPeer
         val localEpochBefore = session.rosterEpoch
@@ -19495,6 +19985,12 @@ class TalkbackCoordinator(
                             "${sessionTag(session)} floorAdmissionFactsIgnored " +
                                 "reason=STALE_ROSTER_EPOCH remote=${snapshot.rosterEpoch} " +
                                 "local=${session.rosterEpoch}"
+                        )
+                    } else if (factsResult.rejectedCycleConflict) {
+                        log(
+                            "${sessionTag(session)} floorAdmissionFactsIgnored " +
+                                "reason=ADMISSION_CYCLE_CONFLICT remote=${snapshot.rosterEpoch} " +
+                                "watermark=${session.floorAdmissionFactsEpochWatermark}"
                         )
                     }
                 }
@@ -19657,6 +20153,7 @@ class TalkbackCoordinator(
                     "FLOOR_REQUESTER_STATE_RESET ${sessionTag(session)} sid=${session.id} " +
                         "peer=${remote.key} reason=E4_REJOIN_ADMISSION"
                 )
+                broadcastHello()
             }
         }
     }
@@ -20365,6 +20862,7 @@ class TalkbackCoordinator(
         val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
         if (!session.localFloorPreempted) return@runOnCoordinatorSync false
         session.localFloorPreempted = false
+        session.pendingPreemptionNotice = null
         true
     }
 
@@ -20373,6 +20871,20 @@ class TalkbackCoordinator(
         if (!session.localAcquireTimedOut) return@runOnCoordinatorSync false
         session.localAcquireTimedOut = false
         true
+    }
+
+    private fun onLocalFloorLost(session: TalkbackSession, preempted: Boolean) {
+        acquireReleaseWatchdog.onFloorLost(session.id)
+        session.pendingTransmit = false
+        stopSessionCapture(session)
+        when (session.ptt.state) {
+            PttState.TALK,
+            PttState.REQUEST_FLOOR -> session.ptt.onEvent(PttEvent.Rejected)
+            else -> Unit
+        }
+        if (preempted) {
+            session.localFloorPreempted = true
+        }
     }
 
     private fun onLocalProtocolFloorAcquired(session: TalkbackSession) {
@@ -20415,9 +20927,7 @@ class TalkbackCoordinator(
         stopSessionCapture(session)
         moduleMixer.setActiveCapture(null)
         session.ptt.onEvent(PttEvent.Release)
-        if (releaseLocalFloorIfHeld(session)) {
-            broadcastFloorRelease(session)
-        }
+        releaseLocalFloorIfHeld(session)?.let { broadcastFloorRelease(session, it) }
         syncProgramRelay(session)
         updateSessionReceivePlayback(session, "acquire_timeout")
     }
@@ -20465,45 +20975,57 @@ class TalkbackCoordinator(
                     } ?: "")
             )
         }
-        val floorSnapshot = groupSessionForFloor?.takeIf {
-            GroupFloorController.canPublishFloorSnapshot(it, localModuleId.value)
-        }?.let { session ->
-            FloorSnapshotDigest(
-                epoch = session.floor.epoch(),
-                version = session.floor.version(),
-                ownerKey = GroupFloorController.canonicalFloorOwnerKey(session),
-                ownerPriority = session.floor.ownerPriority()
-            )
-        }
-        val payload = HelloPayload(
-            moduleId = localModuleId.value,
-            endpoints = endpoints,
-            charging = localHealth.charging,
-            batteryPercent = localHealth.batteryPercent,
-            onlineSinceMs = localHealth.onlineSinceMs,
-            anchorEpoch = anchorSession?.anchorEpoch ?: 0L,
-            primaryModuleId = anchorSession?.anchorModuleId?.value,
-            backupModuleId = anchorSession?.backupAnchorModuleId?.value,
-            channelId = digestSession?.channelId,
-            membershipSessionId = digestSession?.id,
-            membershipSessionType = digestSession?.type?.name,
-            rosterEpoch = digest?.rosterEpoch ?: 0L,
-            meshGeneration = digest?.meshGeneration ?: 0L,
-            memberHash = digest?.memberHash ?: 0,
-            floorSnapshot = floorSnapshot,
-            conferenceStarMediaFacts = starMediaFactsForHello(),
-            meshTrust =
-                groupEstablishmentHelloTrust?.buildLocalHelloDigest()
-                    ?: meshHelloPeerTrustSupplement?.buildLocalHelloDigest(),
-        ).encode()
         val from = endpointRegistry.allOnline().firstOrNull()?.address
             ?: EndpointAddress(localModuleId, com.talkback.core.model.EndpointId("E01"))
-        helloTargets().values.forEach { peer ->
+        helloTargets().forEach { (recipientModuleId, peer) ->
+            val floorSnapshot =
+                groupSessionForFloor?.let {
+                    floorSnapshotDigestForHelloRecipient(it, recipientModuleId)
+                }
+            val payload =
+                HelloPayload(
+                    moduleId = localModuleId.value,
+                    endpoints = endpoints,
+                    charging = localHealth.charging,
+                    batteryPercent = localHealth.batteryPercent,
+                    onlineSinceMs = localHealth.onlineSinceMs,
+                    anchorEpoch = anchorSession?.anchorEpoch ?: 0L,
+                    primaryModuleId = anchorSession?.anchorModuleId?.value,
+                    backupModuleId = anchorSession?.backupAnchorModuleId?.value,
+                    channelId = digestSession?.channelId,
+                    membershipSessionId = digestSession?.id,
+                    membershipSessionType = digestSession?.type?.name,
+                    rosterEpoch = digest?.rosterEpoch ?: 0L,
+                    meshGeneration = digest?.meshGeneration ?: 0L,
+                    memberHash = digest?.memberHash ?: 0,
+                    floorSnapshot = floorSnapshot,
+                    conferenceStarMediaFacts = starMediaFactsForHello(),
+                    meshTrust =
+                        groupEstablishmentHelloTrust?.buildLocalHelloDigest()
+                            ?: meshHelloPeerTrustSupplement?.buildLocalHelloDigest(),
+                ).encode()
             sendSignal(
                 peer,
                 buildSignedEnvelope(SignalType.HELLO, from, null, "hello", payload)
             )
         }
+    }
+
+    private fun floorSnapshotDigestForHelloRecipient(
+        session: TalkbackSession,
+        recipientModuleId: String,
+    ): FloorSnapshotDigest? {
+        if (!GroupFloorController.canPublishFloorSnapshot(session, localModuleId.value)) return null
+        val targetAdmission =
+            GroupFloorAdmissionSupport.helloTargetAdmissionId(session, recipientModuleId)
+        if (targetAdmission.isNullOrBlank()) return null
+        return FloorSnapshotDigest(
+            epoch = session.floor.epoch(),
+            version = session.floor.version(),
+            ownerKey = GroupFloorController.canonicalFloorOwnerKey(session),
+            ownerPriority = session.floor.ownerPriority(),
+            targetAdmissionId = targetAdmission,
+        )
     }
 
     private fun wireIceCallback(session: TalkbackSession, remoteModuleId: String, engine: WebRtcAudioEngine) {
@@ -22161,11 +22683,13 @@ class TalkbackCoordinator(
         conferenceLocalMicFeed.clearSession(session.id)
         receivePathLivenessObserver.clearSession(session.id)
         if (session.floor.owner()?.moduleId == current) {
-            session.floor.owner()?.let { session.floor.release(it) }
-            session.ptt.onEvent(PttEvent.Release)
-            session.pendingTransmit = false
-            stopSessionCapture(session)
-            broadcastFloorRelease(session)
+            session.floor.owner()?.let { holder ->
+                val released = session.floorOwner.prepareLocalFloorRelease(holder)
+                session.ptt.onEvent(PttEvent.Release)
+                session.pendingTransmit = false
+                stopSessionCapture(session)
+                released?.let { broadcastFloorRelease(session, it) }
+            }
         }
         mediaRegistry.releaseGroup(failedAnchorId)
         session.remotePeersByModule.remove(failedAnchorId)
@@ -24651,12 +25175,22 @@ class TalkbackCoordinator(
             if (now - session.lastFloorRequestMs < config.floorRetryMs) return@forEach
             session.lastFloorRequestMs = now
             val traceId = FloorTrace.nextId()
+            if (session.type == SessionType.GROUP) {
+                val wireAdmissionId = request.admissionId
+                val active = localActiveFloorAdmissionId(session)
+                if (wireAdmissionId.isNullOrBlank() || active == null || active != wireAdmissionId) {
+                    session.floorOwner.invalidatePendingRequest()
+                    session.ptt.onEvent(PttEvent.Rejected)
+                    return@forEach
+                }
+            }
             val payload = FloorPayload.forRequest(
                 request.requester,
                 request.requestVersion,
                 request.requestEpoch,
                 request.priority,
-                traceId = traceId
+                traceId = traceId,
+                admissionId = request.admissionId,
             ).encode()
             dispatchFloorRequest(session, payload, traceId)
         }

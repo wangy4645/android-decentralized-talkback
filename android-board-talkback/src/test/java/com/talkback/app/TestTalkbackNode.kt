@@ -169,6 +169,8 @@ internal fun connectGroupAnchorIce(
     anchor.runtime.simulateRemoteIceState("M03", "CONNECTED")
     Thread.sleep(200L)
     listOf(anchor, peerM02, peerM03).forEach { it.runtime.testSeedAuthorityDigestForChannel(channelId) }
+    anchor.runtime.testRebroadcastHello()
+    Thread.sleep(300L)
 }
 
 /** ADR-0016: complete host MEETING_START predicate in stub ICE tests. */

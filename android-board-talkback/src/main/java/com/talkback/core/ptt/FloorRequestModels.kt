@@ -9,13 +9,15 @@ data class PendingFloorRequest(
     val requestVersion: Long,
     val requestEpoch: Long,
     val priority: EndpointPriority,
-    val token: FloorOperationToken
+    val token: FloorOperationToken,
+    val admissionId: String? = null,
 )
 
 data class FloorRequestDecision(
     val requesterKey: String,
     val requestVersion: Long,
     val requestEpoch: Long,
+    val admissionId: String? = null,
     val result: FloorGrantResult,
     val floorVersion: Long,
     val floorEpoch: Long,
@@ -41,7 +43,8 @@ sealed class FloorArbitrationOutcome {
     data class FreshGrant(
         val decision: FloorRequestDecision,
         val grantResult: FloorGrantResult,
-        val previousOwner: EndpointAddress?
+        val previousOwner: EndpointAddress?,
+        val preemptedGrant: FloorRequestDecision? = null,
     ) : FloorArbitrationOutcome()
 
     data class ResendGrant(val decision: FloorRequestDecision) : FloorArbitrationOutcome()

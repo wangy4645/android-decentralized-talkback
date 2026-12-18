@@ -99,6 +99,26 @@ class HelloPayloadTest {
         assertEquals(6L, decoded.floorSnapshot!!.version)
         assertEquals("M02-E01", decoded.floorSnapshot!!.ownerKey)
         assertEquals(EndpointPriority.DISPATCH, decoded.floorSnapshot!!.ownerPriority)
+        assertEquals(null, decoded.floorSnapshot!!.targetAdmissionId)
+    }
+
+    @Test
+    fun encodeDecode_roundTrip_preservesTargetAdmissionId() {
+        val snapshot =
+            FloorSnapshotDigest(
+                epoch = 1L,
+                version = 2L,
+                ownerKey = "M01-E01",
+                targetAdmissionId = "adm-restart-01",
+            )
+        val payload =
+            HelloPayload(
+                moduleId = "M01",
+                endpoints = emptyList(),
+                floorSnapshot = snapshot,
+            )
+        val decoded = HelloPayload.decode(payload.encode())!!
+        assertEquals("adm-restart-01", decoded.floorSnapshot!!.targetAdmissionId)
     }
 
     @Test

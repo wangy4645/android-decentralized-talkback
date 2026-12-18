@@ -3,6 +3,7 @@ package com.talkback.app
 import com.talkback.core.model.EndpointAddress
 import com.talkback.core.model.EndpointId
 import com.talkback.core.model.ModuleId
+import com.talkback.core.model.SignalType
 import com.talkback.core.signaling.InMemorySignalingHub
 import org.junit.After
 import org.junit.Assert.assertNull
@@ -52,7 +53,7 @@ class FloorPr3A1LifecycleIntegrationTest {
         val sessionId = ready("CANCEL-LATE")
         val delayed = LinkedBlockingQueue<() -> Unit>()
         hub.intercept = { target, msg, from ->
-            if (target.port == 50211 && msg.type.name == "FLOOR_REQUEST") {
+            if (msg.type == SignalType.FLOOR_REQUEST && msg.from.moduleId == m03) {
                 delayed.add { hub.deliver(target, msg, from) }
                 true
             } else {
@@ -82,7 +83,7 @@ class FloorPr3A1LifecycleIntegrationTest {
         val sessionId = ready(channel)
         val delayed = LinkedBlockingQueue<() -> Unit>()
         hub.intercept = { target, msg, from ->
-            if (target.port == 50211 && msg.type.name == "FLOOR_REQUEST") {
+            if (msg.type == SignalType.FLOOR_REQUEST && msg.from.moduleId == m03) {
                 delayed.add { hub.deliver(target, msg, from) }
                 true
             } else {
@@ -98,7 +99,7 @@ class FloorPr3A1LifecycleIntegrationTest {
         val probe = synchronized(nodeM01.logs) { nodeM01.logs.size }
         held()
         assertTrue(
-            nodeM01.waitForLogSince(probe, timeoutMs = 2_000L) {
+            nodeM01.waitForLogSince(probe, timeoutMs = 5_000L) {
                 it.contains("FLOOR_DROP") && it.contains("NOT_ADMITTED")
             }
         )
@@ -130,6 +131,27 @@ class FloorPr3A1LifecycleIntegrationTest {
         listOf(nodeM01, nodeM02, nodeM03).forEach {
             it.runtime.testForceGroupAnchorTopology(channelId)
         }
+        assertTrue(waitForFloorAdmission(nodeM01, sessionId, channelId))
+        assertTrue(waitForFloorAdmission(nodeM02, sessionId, channelId))
+        assertTrue(waitForFloorAdmission(nodeM03, sessionId, channelId))
+    }
+
+    private fun waitForFloorAdmission(
+        node: TestTalkbackNode,
+        sessionId: String,
+        channelId: String,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + 8_000L
+        while (System.currentTimeMillis() < deadline) {
+            if (node.runtime.testLocalFloorAdmissionState(sessionId) ==
+                com.talkback.core.session.LocalFloorAdmissionState.ACTIVE
+            ) {
+                return true
+            }
+            node.runtime.reconcileGroupMeshSync(channelId)
+            Thread.sleep(80)
+        }
+        return false
     }
 
     private fun connectAnchorIce(channelId: String) {

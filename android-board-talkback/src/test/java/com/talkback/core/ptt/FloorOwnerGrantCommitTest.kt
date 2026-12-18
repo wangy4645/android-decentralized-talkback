@@ -22,6 +22,7 @@ class FloorOwnerGrantCommitTest {
         owner.floor.applySnapshot(null, 2L, 1L)
         owner.beginRequest("room", m03, EndpointPriority.NORMAL, currentFloorEpoch = 1L, requestVersion = 1L)
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m03,
                 floorVersion = 1L,
@@ -45,6 +46,7 @@ class FloorOwnerGrantCommitTest {
         owner.floor.applySnapshot(m03, 2L, 1L, EndpointPriority.NORMAL)
         owner.beginRequest("room", m03, EndpointPriority.NORMAL, currentFloorEpoch = 1L, requestVersion = 1L)
         val outcome = owner.commitGrant(
+            "sess",
             FloorGrantCompletion(
                 owner = m03,
                 floorVersion = 2L,

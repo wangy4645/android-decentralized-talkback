@@ -35,7 +35,7 @@ class PttStateMachine {
 
             PttState.TALK -> when (event) {
                 PttEvent.Release -> PttState.RELEASE_FLOOR
-                PttEvent.RemoteHangup -> PttState.IDLE
+                PttEvent.Rejected, PttEvent.RemoteHangup -> PttState.IDLE
                 else -> PttState.TALK
             }
 
