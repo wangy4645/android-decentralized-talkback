@@ -29,7 +29,6 @@ import com.talkback.core.qos.QosSnapshot
 import com.talkback.core.session.ChannelMeshHostElection
 import com.talkback.core.session.ChannelReadiness
 import com.talkback.core.session.SessionType
-import com.talkback.appprod.enrollment.EstablishmentEnrollmentCoordinator
 import com.talkback.appprod.enrollment.EstablishmentEnrollmentPolicy
 import com.talkback.appprod.enrollment.EstablishmentEnrollmentServices
 import com.talkback.core.session.gbc.bootstrap.LabDeploymentTrustBootstrap
@@ -149,13 +148,6 @@ class TalkbackRuntimeManager(private val appContext: Context) {
 
     fun enrollmentCoordinatorPhase() =
         EstablishmentEnrollmentServices.coordinator?.currentPhase()
-
-    fun submitEstablishmentEnrollmentBase64(signedDeliveryBase64: String) =
-        EstablishmentEnrollmentServices.coordinator?.submitSignedDeliveryBase64(signedDeliveryBase64)
-            ?: EstablishmentEnrollmentCoordinator.SubmitResult.Failed(
-                "E_ENROLL_PERSIST_FAILED",
-                "runtime not started",
-            )
 
     fun start(config: AppConfig): Result<Unit> {
         return runCatching {
