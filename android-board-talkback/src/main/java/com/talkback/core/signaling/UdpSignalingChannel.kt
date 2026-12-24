@@ -36,6 +36,9 @@ class UdpSignalingChannel(
     private val localModuleId: String = "LOCAL",
     private val localAddressProbe: NetworkInterfaceSubnetProvider = NetworkInterfaceSubnetProvider()
 ) : SignalingChannel, SignalingTransportBinding {
+    private val bindingLock = Any()
+    @Volatile
+    private var bindEpoch: Long = 0L
     private val socketRef = AtomicReference<DatagramSocket?>(null)
     private var listener: ((SignalEnvelope, PeerTarget) -> Unit)? = null
     private val running = AtomicBoolean(false)
@@ -99,8 +102,10 @@ class UdpSignalingChannel(
     }
 
     override fun start(localPort: Int) {
-        this.localPort = localPort
-        running.set(true)
+        synchronized(bindingLock) {
+            this.localPort = localPort
+            running.set(true)
+        }
         io.submit {
             val buf = ByteArray(8192)
             while (running.get()) {
@@ -199,9 +204,14 @@ class UdpSignalingChannel(
     }
 
     override fun stop() {
-        running.set(false)
-        val stoppingSocketId = socketId
-        invalidateBinding("stop")
+        val stoppingSocketId: Long
+        synchronized(bindingLock) {
+            running.set(false)
+            bindEpoch++
+            localPort = -1
+            stoppingSocketId = socketId
+            closeSocketLocked("stop")
+        }
         if (stoppingSocketId > 0L) {
             lifecycleReporter?.onReceiveLoopStopped(stoppingSocketId)
         }
@@ -230,6 +240,9 @@ class UdpSignalingChannel(
         envelope: SignalEnvelope,
         countsAsLocalOutbound: Boolean,
     ): Boolean {
+        if (!running.get()) {
+            return false
+        }
         if (!isMainLooperThread()) {
             return sendInternal(target, envelope, countsAsLocalOutbound)
         }
@@ -262,6 +275,9 @@ class UdpSignalingChannel(
     }
 
     private fun sendInternal(target: PeerTarget, envelope: SignalEnvelope, countsAsLocalOutbound: Boolean): Boolean {
+        if (!running.get()) {
+            return false
+        }
         ensureSocketBound("send")
         val data = runCatching { encode(envelope).toByteArray() }.getOrElse { byteArrayOf() }
         val dst = "${target.host}:${target.port}"
@@ -336,93 +352,111 @@ class UdpSignalingChannel(
         this.listener = listener
     }
 
-    @Synchronized
     override fun invalidateBinding(reason: String) {
+        synchronized(bindingLock) {
+            closeSocketLocked(reason)
+        }
+    }
+
+    private fun closeSocketLocked(reason: String) {
         val closingSocketId = socketId
-        val oldSocket = socketRef.getAndSet(null)
-        oldSocket?.close()
+        socketRef.getAndSet(null)?.close()
         socketId = 0L
         if (closingSocketId > 0L) {
             lifecycleReporter?.onSocketClosed(closingSocketId, reason)
         }
     }
 
-    @Synchronized
     override fun rebindBinding(networkId: String, reason: String) {
-        if (localPort <= 0) return
-        val oldSocket = socketRef.getAndSet(null)
-        oldSocket?.close()
-        val oldSocketId = socketId
+        val port: Int
+        val epoch: Long
+        val oldSocketId: Long
+        synchronized(bindingLock) {
+            if (!running.get() || localPort <= 0) return
+            port = localPort
+            epoch = bindEpoch
+            oldSocketId = socketId
+            socketRef.getAndSet(null)?.close()
+        }
         val newSocketId = TransportCapabilityTrace.nextSocketId()
-        val newSocket = runCatching { DatagramSocket(localPort) }.getOrElse { error ->
-            TalkbackLog.e(
-                "SIGNAL_SOCKET_REBIND_FAILED port=$localPort reason=$reason networkId=$networkId",
-                error
-            )
-            return
-        }
-        val boundNetworkId = socketBinder?.bindSocket(newSocket)
-            ?: SignalingTransportManager.BOUND_NETWORK_UNBOUND
-        val now = System.currentTimeMillis()
-        qualificationRebindGeneration = signalingGeneration?.advanceRebindGeneration() ?: run {
-            rebindGeneration += 1L
-            rebindGeneration
-        }
-        rebindGeneration = qualificationRebindGeneration
-        TransportCapabilityTrace.socketBound(
-            socketId = newSocketId,
-            networkId = networkId,
-            localAddress = localIp(newSocket),
-            boundNetworkId = boundNetworkId,
+        val newSocket =
+            runCatching { DatagramSocket(port) }.getOrElse { error ->
+                TalkbackLog.e(
+                    "SIGNAL_SOCKET_REBIND_FAILED port=$port reason=$reason networkId=$networkId",
+                    error,
+                )
+                return
+            }
+        val boundNetworkId =
+            socketBinder?.bindSocket(newSocket)
+                ?: SignalingTransportManager.BOUND_NETWORK_UNBOUND
+        synchronized(bindingLock) {
+            if (!running.get() || localPort != port || bindEpoch != epoch) {
+                newSocket.close()
+                return
+            }
+            val now = System.currentTimeMillis()
+            qualificationRebindGeneration =
+                signalingGeneration?.advanceRebindGeneration() ?: run {
+                    rebindGeneration += 1L
+                    rebindGeneration
+                }
             rebindGeneration = qualificationRebindGeneration
-        )
-        // Epoch handoff ordering (2026-10-27 field, M01 "LOCAL_NOT_BIDIRECTIONAL" lock-up): the tracker
-        // MUST learn (socketId, generation) before any sender/receiver thread can touch the new socket.
-        // Otherwise FIRST_OUTBOUND/INBOUND_AFTER_REBIND for the new epoch is rejected and never re-emitted.
-        linkQualificationFacts?.onSocketBound(newSocketId, qualificationRebindGeneration, networkId)
-        socketBoundAtMs = now
-        rebindAtMs = now
-        lastInboundOnCurrentSocketMs = 0L
-        awaitingFirstInboundSocketId = newSocketId
-        awaitingFirstOutboundSocketId = newSocketId
-        hasOutboundAfterRebind = false
-        hasInboundAfterRebind = false
-        bidirectionalConfirmedGeneration = null
-        lastBlockingSocketId = 0L
-        lastBlockingLogMs = 0L
-        socketId = newSocketId
-        socketRef.set(newSocket)
-        if (reason == "qualification_repair") {
-            LinkQualificationTrace.linkRepairSocketContext(
-                phase = "AFTER_REBIND_SOCKET",
-                repairReason = QualificationFailureReason.QUALIFICATION_TIMEOUT,
-                repairAttempt = -1,
-                beforeSocketId = oldSocketId,
-                afterSocketId = newSocketId,
-                rebindGeneration = qualificationRebindGeneration,
+            TransportCapabilityTrace.socketBound(
+                socketId = newSocketId,
                 networkId = networkId,
-                boundNetwork = boundNetworkId
+                localAddress = localIp(newSocket),
+                boundNetworkId = boundNetworkId,
+                rebindGeneration = qualificationRebindGeneration,
             )
-        }
-        if (!hadSocket) {
-            hadSocket = true
-            lifecycleReporter?.onSocketCreated(newSocketId, localPort)
-        } else {
-            lifecycleReporter?.onSocketRebind(newSocketId, localPort, reason, boundNetworkId)
-        }
-        lifecycleReporter?.onSocketBound(newSocketId, localPort, boundNetworkId)
-        if (running.get()) {
-            lifecycleReporter?.onReceiveLoopStarted(newSocketId)
-            linkQualificationFacts?.onReceiveLoopStarted(newSocketId, qualificationRebindGeneration)
+            linkQualificationFacts?.onSocketBound(newSocketId, qualificationRebindGeneration, networkId)
+            socketBoundAtMs = now
+            rebindAtMs = now
+            lastInboundOnCurrentSocketMs = 0L
+            awaitingFirstInboundSocketId = newSocketId
+            awaitingFirstOutboundSocketId = newSocketId
+            hasOutboundAfterRebind = false
+            hasInboundAfterRebind = false
+            bidirectionalConfirmedGeneration = null
+            lastBlockingSocketId = 0L
+            lastBlockingLogMs = 0L
+            socketId = newSocketId
+            socketRef.set(newSocket)
+            if (reason == "qualification_repair") {
+                LinkQualificationTrace.linkRepairSocketContext(
+                    phase = "AFTER_REBIND_SOCKET",
+                    repairReason = QualificationFailureReason.QUALIFICATION_TIMEOUT,
+                    repairAttempt = -1,
+                    beforeSocketId = oldSocketId,
+                    afterSocketId = newSocketId,
+                    rebindGeneration = qualificationRebindGeneration,
+                    networkId = networkId,
+                    boundNetwork = boundNetworkId,
+                )
+            }
+            if (!hadSocket) {
+                hadSocket = true
+                lifecycleReporter?.onSocketCreated(newSocketId, port)
+            } else {
+                lifecycleReporter?.onSocketRebind(newSocketId, port, reason, boundNetworkId)
+            }
+            lifecycleReporter?.onSocketBound(newSocketId, port, boundNetworkId)
+            if (running.get()) {
+                lifecycleReporter?.onReceiveLoopStarted(newSocketId)
+                linkQualificationFacts?.onReceiveLoopStarted(newSocketId, qualificationRebindGeneration)
+            }
         }
     }
 
-    @Synchronized
     private fun ensureSocketBound(reason: String) {
-        if (socketRef.get() != null || localPort <= 0) return
+        val shouldRebind =
+            synchronized(bindingLock) {
+                running.get() && localPort > 0 && socketRef.get() == null
+            }
+        if (!shouldRebind) return
         rebindBinding(
             networkId = TransportCapabilityTrace.currentNetworkId(),
-            reason = "recover_$reason"
+            reason = "recover_$reason",
         )
     }
 

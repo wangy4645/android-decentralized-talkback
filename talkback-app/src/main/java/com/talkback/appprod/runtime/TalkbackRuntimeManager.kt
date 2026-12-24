@@ -171,72 +171,84 @@ class TalkbackRuntimeManager(private val appContext: Context) {
                 )
             enrollmentCoordinator.onRuntimeStarting()
             EstablishmentEnrollmentServices.attachCoordinator(enrollmentCoordinator)
-            val created = TalkbackRuntimeFactory.create(
-                context = appContext,
-                config = TalkbackRuntimeConfig(
-                    localModuleId = ModuleId(config.moduleId.trim().uppercase()),
-                    signalingPort = config.signalingPort,
-                    autoAcceptIncoming = config.autoAcceptIncoming,
-                    sessionIdleTimeoutMs = 120_000L,
-                    cleanupIntervalMs = 5_000L,
-                    heartbeatIntervalMs = 2_000L,
-                    autoReDialOnModuleRecovery = config.autoRedial,
-                    sharedSecret = config.sharedSecret,
-                    allowedModuleIds = config.effectiveAllowedModuleIds(),
-                    maxConferenceModules = MediaTopologyPolicy.DEFAULT_MAX_CONFERENCE_MODULES,
-                    autoAcceptConferenceInvites = config.meetingAutoJoin,
-                    acquireReleaseTimeoutMs = 500L
-                ),
-                mode = AudioEngineMode.REAL_WEBRTC,
-                staticPeers = config.staticPeers(),
-                onLog = { TalkbackLog.i(it) },
-                sharedEstablishmentProductionRuntime = enrollmentCoordinator.sharedProductionRuntime(),
-            )
-            created.onEndpointTextReceived = { event ->
-                onEndpointTextReceived?.invoke(event)
+            var created: TalkbackRuntime? = null
+            try {
+                val next =
+                    TalkbackRuntimeFactory.create(
+                        context = appContext,
+                        config = TalkbackRuntimeConfig(
+                            localModuleId = ModuleId(config.moduleId.trim().uppercase()),
+                            signalingPort = config.signalingPort,
+                            autoAcceptIncoming = config.autoAcceptIncoming,
+                            sessionIdleTimeoutMs = 120_000L,
+                            cleanupIntervalMs = 5_000L,
+                            heartbeatIntervalMs = 2_000L,
+                            autoReDialOnModuleRecovery = config.autoRedial,
+                            sharedSecret = config.sharedSecret,
+                            allowedModuleIds = config.effectiveAllowedModuleIds(),
+                            maxConferenceModules = MediaTopologyPolicy.DEFAULT_MAX_CONFERENCE_MODULES,
+                            autoAcceptConferenceInvites = config.meetingAutoJoin,
+                            acquireReleaseTimeoutMs = 500L
+                        ),
+                        mode = AudioEngineMode.REAL_WEBRTC,
+                        staticPeers = config.staticPeers(),
+                        onLog = { TalkbackLog.i(it) },
+                        sharedEstablishmentProductionRuntime = enrollmentCoordinator.sharedProductionRuntime(),
+                    )
+                created = next
+                next.onEndpointTextReceived = { event ->
+                    onEndpointTextReceived?.invoke(event)
+                }
+                next.onChannelTextReceived = { event ->
+                    onChannelTextReceived?.invoke(event)
+                }
+                next.onEndpointAttachmentReceived = { event ->
+                    onEndpointAttachmentReceived?.invoke(event)
+                }
+                next.onChannelAttachmentReceived = { event ->
+                    onChannelAttachmentReceived?.invoke(event)
+                }
+                next.onEndpointBulkAttachmentReceived = { event ->
+                    onEndpointBulkAttachmentReceived?.invoke(event)
+                }
+                next.onRemoteLiveVideoTrack = { track ->
+                    onRemoteLiveVideoTrack?.invoke(track)
+                }
+                next.onChannelTaskUpdated = { snap ->
+                    onChannelTaskUpdated?.invoke(snap)
+                }
+                next.start()
+                runtime = next
+                created = null
+                enrollmentCoordinator.onRuntimeStarted()
+                skipNextMeshBackoff = true
+                hadReachableTeammates = false
+                lastMeshCallAttemptMs = 0L
+                consecutiveWarmupFailures = 0
+                lastWarmupAttemptMs = 0L
+                bindLocalEndpoint(config)
+            } finally {
+                created?.stop()
             }
-            created.onChannelTextReceived = { event ->
-                onChannelTextReceived?.invoke(event)
-            }
-            created.onEndpointAttachmentReceived = { event ->
-                onEndpointAttachmentReceived?.invoke(event)
-            }
-            created.onChannelAttachmentReceived = { event ->
-                onChannelAttachmentReceived?.invoke(event)
-            }
-            created.onEndpointBulkAttachmentReceived = { event ->
-                onEndpointBulkAttachmentReceived?.invoke(event)
-            }
-            created.onRemoteLiveVideoTrack = { track ->
-                onRemoteLiveVideoTrack?.invoke(track)
-            }
-            created.onChannelTaskUpdated = { snap ->
-                onChannelTaskUpdated?.invoke(snap)
-            }
-            created.start()
-            runtime = created
-            enrollmentCoordinator.onRuntimeStarted()
-            skipNextMeshBackoff = true
-            hadReachableTeammates = false
-            lastMeshCallAttemptMs = 0L
-            consecutiveWarmupFailures = 0
-            lastWarmupAttemptMs = 0L
-            bindLocalEndpoint(config)
         }.onFailure {
+            TalkbackLog.e("RuntimeManager.start failed: ${it.message}", it)
             stop()
         }
     }
 
     fun stop() {
-        runtime?.onEndpointTextReceived = null
-        runtime?.onChannelTextReceived = null
-        runtime?.onEndpointAttachmentReceived = null
-        runtime?.onChannelAttachmentReceived = null
-        runtime?.onEndpointBulkAttachmentReceived = null
-        runtime?.onRemoteLiveVideoTrack = null
-        runtime?.onChannelTaskUpdated = null
-        runtime?.stop()
+        val toStop = runtime
         runtime = null
+        toStop?.onEndpointTextReceived = null
+        toStop?.onChannelTextReceived = null
+        toStop?.onEndpointAttachmentReceived = null
+        toStop?.onChannelAttachmentReceived = null
+        toStop?.onEndpointBulkAttachmentReceived = null
+        toStop?.onRemoteLiveVideoTrack = null
+        toStop?.onChannelTaskUpdated = null
+        runCatching { toStop?.stop() }.onFailure {
+            TalkbackLog.e("RuntimeManager.stop failed: ${it.message}", it)
+        }
         EstablishmentEnrollmentServices.clear()
         skipNextMeshBackoff = true
         hadReachableTeammates = false

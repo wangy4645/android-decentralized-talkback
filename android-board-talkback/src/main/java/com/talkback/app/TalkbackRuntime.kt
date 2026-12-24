@@ -4,6 +4,7 @@ import com.talkback.core.discovery.MeshSweepGossipConfig
 import com.talkback.core.media.MediaTopologyPolicy
 import com.talkback.core.discovery.MeshSweepGossipDiscovery
 import com.talkback.core.discovery.StaticPeerDiscoveryService
+import com.talkback.core.signaling.AndroidSignalingSocketBinder
 import com.talkback.core.discovery.StaticPeerEntry
 import com.talkback.core.endpointtext.EndpointTextEvent
 import com.talkback.core.channeltext.ChannelTextEvent
@@ -72,7 +73,8 @@ class TalkbackRuntime(
     private val endpointRegistry: EndpointRegistry,
     private val staticDiscovery: StaticPeerDiscoveryService,
     private val gossipDiscovery: MeshSweepGossipDiscovery? = null,
-    private val networkCapabilityObserver: NetworkCapabilityObserver? = null
+    private val networkCapabilityObserver: NetworkCapabilityObserver? = null,
+    private val signalingSocketBinder: AndroidSignalingSocketBinder? = null,
 ) {
     fun acquireReleaseTimeoutMs(): Long = config.acquireReleaseTimeoutMs
 
@@ -84,8 +86,15 @@ class TalkbackRuntime(
     }
 
     fun stop() {
-        coordinator.stop()
-        networkCapabilityObserver?.stop()
+        runCatching { coordinator.stop() }.onFailure {
+            com.talkback.core.util.TalkbackLog.e("TalkbackRuntime.stop coordinator failed", it)
+        }
+        runCatching { networkCapabilityObserver?.stop() }.onFailure {
+            com.talkback.core.util.TalkbackLog.e("TalkbackRuntime.stop network observer failed", it)
+        }
+        runCatching { signalingSocketBinder?.detachRegistry() }.onFailure {
+            com.talkback.core.util.TalkbackLog.e("TalkbackRuntime.stop signaling binder failed", it)
+        }
     }
 
     fun updateStaticPeers(peers: List<StaticPeerEntry>) {

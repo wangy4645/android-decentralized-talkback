@@ -111,13 +111,14 @@ class SelectedOperationalNetworkRegistry(
 
 
     fun addListener(listener: (Event) -> Unit): () -> Unit {
-
         listeners.add(listener)
-
-        replayCurrent(listener)
-
+        try {
+            replayCurrent(listener)
+        } catch (failure: Throwable) {
+            listeners.remove(listener)
+            throw failure
+        }
         return { listeners.remove(listener) }
-
     }
 
 
@@ -137,10 +138,28 @@ class SelectedOperationalNetworkRegistry(
 
 
     fun seedFromActiveNetwork() {
-
-        connectivityManager.activeNetwork?.let(::onNetworkAvailable)
-
+        reconcileWithActiveNetwork()
     }
+
+    /** Align registry with Android connectivity facts (service restart / offline gaps). */
+    fun reconcileWithActiveNetwork() {
+        val active = connectivityManager.activeNetwork
+        val snapshot = current
+        when {
+            active == null ->
+                if (snapshot != null) {
+                    onNetworkLost(snapshot.network)
+                }
+            snapshot == null -> onNetworkAvailable(active)
+            snapshot.network == active -> onNetworkPropertiesChanged(active)
+            else -> {
+                onNetworkLost(snapshot.network)
+                onNetworkAvailable(active)
+            }
+        }
+    }
+
+    internal fun subscribedListenerCount(): Int = listeners.size
 
 
 

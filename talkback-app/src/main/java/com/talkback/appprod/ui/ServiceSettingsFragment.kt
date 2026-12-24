@@ -68,7 +68,7 @@ class ServiceSettingsFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         bindLocalIp()
-        refreshButtons(isRuntimeAttached())
+        syncServiceUiFromRuntime()
     }
 
     fun updateServiceState(state: String, detail: String) {
@@ -81,6 +81,31 @@ class ServiceSettingsFragment : Fragment() {
     private fun isRuntimeAttached(): Boolean {
         val app = TalkbackApp.get(requireContext())
         return app.serviceRunning && app.runtimeManager.getRuntime() != null
+    }
+
+    private fun syncServiceUiFromRuntime() {
+        if (!::txtState.isInitialized) return
+        val attached = isRuntimeAttached()
+        refreshButtons(attached)
+        if (attached) {
+            val cfg = store.load()
+            txtState.text =
+                getString(
+                    R.string.settings_state_running,
+                    TalkbackForegroundService.STATE_RUNNING,
+                    "${cfg.moduleId}-${cfg.endpointId}",
+                )
+            return
+        }
+        val app = TalkbackApp.get(requireContext())
+        if (!app.serviceRunning) {
+            txtState.text =
+                getString(
+                    R.string.settings_state_running,
+                    app.lastServiceBroadcastState,
+                    app.lastServiceBroadcastDetail,
+                )
+        }
     }
 
     private fun bindLocalIp() {

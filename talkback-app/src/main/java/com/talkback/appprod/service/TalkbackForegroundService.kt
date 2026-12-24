@@ -305,6 +305,8 @@ class TalkbackForegroundService : Service() {
     }
 
     private fun sendServiceState(state: String, detail: String) {
+        TalkbackApp.get(this).lastServiceBroadcastState = state
+        TalkbackApp.get(this).lastServiceBroadcastDetail = detail
         val intent = Intent(ACTION_SERVICE_STATE).apply {
             setPackage(packageName)
             putExtra(EXTRA_SERVICE_STATE, state)

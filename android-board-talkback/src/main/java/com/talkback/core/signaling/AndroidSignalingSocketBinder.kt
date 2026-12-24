@@ -12,16 +12,30 @@ class AndroidSignalingSocketBinder : SignalingSocketBinder {
     @Volatile
     private var activeNetworkId: String = SignalingTransportManager.BOUND_NETWORK_UNBOUND
 
+    private var registryUnsubscribe: (() -> Unit)? = null
+
     fun attachRegistry(registry: SelectedOperationalNetworkRegistry) {
-        registry.addListener { event ->
-            when (event) {
-                is SelectedOperationalNetworkRegistry.Event.Selected,
-                is SelectedOperationalNetworkRegistry.Event.Updated ->
-                    onNetworkAvailable(event.snapshot.network, event.snapshot.networkId)
-                is SelectedOperationalNetworkRegistry.Event.Lost ->
-                    onNetworkLost(event.snapshot.networkId)
-            }
+        detachRegistry()
+        try {
+            registryUnsubscribe =
+                registry.addListener { event ->
+                    when (event) {
+                        is SelectedOperationalNetworkRegistry.Event.Selected,
+                        is SelectedOperationalNetworkRegistry.Event.Updated ->
+                            onNetworkAvailable(event.snapshot.network, event.snapshot.networkId)
+                        is SelectedOperationalNetworkRegistry.Event.Lost ->
+                            onNetworkLost(event.snapshot.networkId)
+                    }
+                }
+        } catch (failure: Throwable) {
+            registryUnsubscribe = null
+            throw failure
         }
+    }
+
+    fun detachRegistry() {
+        registryUnsubscribe?.invoke()
+        registryUnsubscribe = null
     }
 
     fun onNetworkAvailable(network: Network, networkId: String) {

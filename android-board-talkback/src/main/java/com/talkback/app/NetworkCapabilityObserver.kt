@@ -17,42 +17,64 @@ class NetworkCapabilityObserver(
 ) {
     private val connectivity =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val callbackLock = Any()
     private var callback: ConnectivityManager.NetworkCallback? = null
 
     fun start() {
-        if (callback != null) return
-        val cb =
-            object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    publishAvailable(network)
-                }
+        synchronized(callbackLock) {
+            if (callback != null) return
+            val cb =
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        withActiveCallback(this) { publishAvailable(network) }
+                    }
 
-                override fun onLost(network: Network) {
-                    publishLost(network)
-                }
+                    override fun onLost(network: Network) {
+                        withActiveCallback(this) { publishLost(network) }
+                    }
 
-                override fun onLinkPropertiesChanged(
-                    network: Network,
-                    linkProperties: LinkProperties,
-                ) {
-                    operationalNetworkRegistry.onNetworkPropertiesChanged(network)
-                }
+                    override fun onLinkPropertiesChanged(
+                        network: Network,
+                        linkProperties: LinkProperties,
+                    ) {
+                        withActiveCallback(this) {
+                            operationalNetworkRegistry.onNetworkPropertiesChanged(network)
+                        }
+                    }
 
-                override fun onCapabilitiesChanged(
-                    network: Network,
-                    networkCapabilities: NetworkCapabilities,
-                ) {
-                    operationalNetworkRegistry.onNetworkPropertiesChanged(network)
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities,
+                    ) {
+                        withActiveCallback(this) {
+                            operationalNetworkRegistry.onNetworkPropertiesChanged(network)
+                        }
+                    }
                 }
-            }
-        callback = cb
-        connectivity.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
-        connectivity.activeNetwork?.let(::publishAvailable)
+            callback = cb
+            connectivity.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
+            connectivity.activeNetwork?.let(::publishAvailable)
+        }
     }
 
     fun stop() {
-        callback?.let { connectivity.unregisterNetworkCallback(it) }
-        callback = null
+        val toUnregister =
+            synchronized(callbackLock) {
+                val stale = callback
+                callback = null
+                stale
+            }
+        toUnregister?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+    }
+
+    private inline fun withActiveCallback(
+        cb: ConnectivityManager.NetworkCallback,
+        action: () -> Unit,
+    ) {
+        synchronized(callbackLock) {
+            if (callback !== cb) return
+            action()
+        }
     }
 
     private fun publishAvailable(network: Network) {

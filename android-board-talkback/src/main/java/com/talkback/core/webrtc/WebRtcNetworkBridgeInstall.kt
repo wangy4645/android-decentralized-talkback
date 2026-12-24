@@ -1,5 +1,6 @@
 package com.talkback.core.webrtc
 
+import android.net.ConnectivityManager
 import com.talkback.core.network.SelectedOperationalNetworkRegistry
 import java.util.concurrent.atomic.AtomicInteger
 import org.webrtc.NetworkMonitor
@@ -15,6 +16,12 @@ internal object WebRtcNetworkBridgeInstall {
     private var installed = false
 
     private val installOrdinal = AtomicInteger(0)
+
+    /** Process-scoped registry for production; tests may inject via [register] instead. */
+    fun getOrCreateRegistry(connectivityManager: ConnectivityManager): SelectedOperationalNetworkRegistry =
+        synchronized(this) {
+            registry ?: SelectedOperationalNetworkRegistry(connectivityManager).also { registry = it }
+        }
 
     fun register(registry: SelectedOperationalNetworkRegistry) {
         synchronized(this) {

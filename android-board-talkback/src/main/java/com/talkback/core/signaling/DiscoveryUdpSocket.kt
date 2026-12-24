@@ -90,6 +90,7 @@ class DiscoveryUdpSocket(
     }
 
     override fun send(target: PeerTarget, envelope: SignalEnvelope) {
+        if (!running.get()) return
         ensureSocketBound()
         val activeSocket = socketRef.get() ?: return
         runCatching {
@@ -112,7 +113,7 @@ class DiscoveryUdpSocket(
 
     @Synchronized
     override fun rebindBinding(networkId: String, reason: String) {
-        if (listenPort <= 0) return
+        if (!running.get() || listenPort <= 0) return
         lastNetworkId = networkId
         lastRebindReason = reason
         cancelPendingRetry()
@@ -122,7 +123,7 @@ class DiscoveryUdpSocket(
 
     @Synchronized
     private fun ensureSocketBound() {
-        if (socketRef.get() != null || listenPort <= 0) return
+        if (!running.get() || socketRef.get() != null || listenPort <= 0) return
         lastNetworkId = "recover"
         lastRebindReason = "send_without_socket"
         cancelPendingRetry()
@@ -132,7 +133,7 @@ class DiscoveryUdpSocket(
 
     @Synchronized
     private fun attemptRebind(networkId: String, reason: String) {
-        if (!running.get() && listenPort <= 0) return
+        if (!running.get() || listenPort <= 0) return
         val attempt = retryAttempt + 1
         DiscoveryTransportTrace.rebindRequested(listenPort, networkId, reason, attempt)
         closeActiveSocket()
@@ -167,7 +168,7 @@ class DiscoveryUdpSocket(
     @Synchronized
     private fun scheduleRebindRetry(networkId: String, reason: String) {
         if (scheduler == null) return
-        if (!running.get() && listenPort <= 0) return
+        if (!running.get()) return
         retryAttempt++
         val delayMs = retryDelaysMs[minOf(retryAttempt - 1, retryDelaysMs.lastIndex)]
         DiscoveryTransportTrace.rebindRetryScheduled(
@@ -181,6 +182,7 @@ class DiscoveryUdpSocket(
         pendingRetry = scheduler.schedule(
             {
                 synchronized(this) {
+                    if (!running.get()) return@schedule
                     attemptRebind(networkId, reason)
                 }
             },

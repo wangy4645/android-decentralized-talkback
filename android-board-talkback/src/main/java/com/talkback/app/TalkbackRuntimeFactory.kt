@@ -169,11 +169,12 @@ object TalkbackRuntimeFactory {
         val connectivity =
             context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val operationalNetworkRegistry =
-            selectedOperationalNetworkRegistry ?: SelectedOperationalNetworkRegistry(connectivity)
+            selectedOperationalNetworkRegistry
+                ?: WebRtcNetworkBridgeInstall.getOrCreateRegistry(connectivity)
         val socketBinder = AndroidSignalingSocketBinder()
-        socketBinder.attachRegistry(operationalNetworkRegistry)
         WebRtcNetworkBridgeInstall.register(operationalNetworkRegistry)
-        operationalNetworkRegistry.seedFromActiveNetwork()
+        operationalNetworkRegistry.reconcileWithActiveNetwork()
+        return try {
         val resolvedDiscoveryTransport = discoveryTransport ?: DiscoveryUdpSocket(socketBinder = socketBinder).also {
             transportManager.attachBinding(it)
         }
@@ -698,9 +699,11 @@ object TalkbackRuntimeFactory {
             endpointRegistry,
             staticDiscovery,
             gossip,
-            networkObserver
+            networkObserver,
+            signalingSocketBinder = socketBinder,
         )
-        return TalkbackRuntimeBundle(
+        socketBinder.attachRegistry(operationalNetworkRegistry)
+        TalkbackRuntimeBundle(
             runtime,
             gossip,
             conferenceSessionMediaControlRegistry,
@@ -710,6 +713,10 @@ object TalkbackRuntimeFactory {
             meetingProfile01SessionIndex,
             profile01EstablishmentAuthority,
         )
+        } catch (failure: Throwable) {
+            socketBinder.detachRegistry()
+            throw failure
+        }
     }
 
     private fun resolveEstablishmentProductionRuntime(

@@ -42,6 +42,12 @@ class TalkbackApp : Application() {
     var serviceRunning: Boolean = false
         internal set
 
+    var lastServiceBroadcastState: String = com.talkback.appprod.service.TalkbackForegroundService.STATE_STOPPED
+        internal set
+
+    var lastServiceBroadcastDetail: String = ""
+        internal set
+
     override fun attachBaseContext(base: Context) {
         AppLocaleController.applyStored(base)
         super.attachBaseContext(base)

@@ -209,6 +209,17 @@ android {
                 "com/talkback/core/discovery/FixedDiscoveryService.kt",
                 "com/talkback/core/signaling/InMemorySignalingHub.kt",
             ),
+            "serviceRestartS0DeskOnly" to
+                listOf(
+                    "com/talkback/app/ServiceRestartLifecycleIntegrationTest.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
+            "serviceRestartS02DeskOnly" to
+                listOf(
+                    "com/talkback/core/signaling/UdpSignalingChannelStopLifecycleDeskTest.kt",
+                    "com/talkback/core/signaling/UdpSignalingChannelSendErrorFormatTest.kt",
+                ),
             "groupL0IceRestartDeskOnly" to
                 listOf(
                     "com/talkback/core/session/GroupL0IceRestartAdmissionTest.kt",
