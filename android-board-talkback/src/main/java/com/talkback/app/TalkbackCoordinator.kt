@@ -2501,6 +2501,10 @@ class TalkbackCoordinator(
     private val heldConferenceMediaReleaseContinuations = java.util.ArrayDeque<() -> Unit>()
     @Volatile
     private var holdConferenceMediaReleaseForTest = false
+    private val heldGroupInviteEngineContinuations = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+    @Volatile
+    private var holdGroupInviteEngineForTest = false
+    private val lastUnicastMediaStats = ConcurrentHashMap<String, com.talkback.core.webrtc.MediaContinuitySnapshot>()
     private data class PendingConferenceRejoin(
         val hostSessionId: String?,
         val attemptId: Long,
@@ -3287,6 +3291,12 @@ class TalkbackCoordinator(
             },
             config.heartbeatIntervalMs,
             config.heartbeatIntervalMs,
+            TimeUnit.MILLISECONDS
+        )
+        scheduler.scheduleAtFixedRate(
+            { runOnCoordinator { emitUnicastMediaStats() } },
+            2_000L,
+            2_000L,
             TimeUnit.MILLISECONDS
         )
         runOnCoordinator { broadcastHello() }
@@ -5310,6 +5320,10 @@ class TalkbackCoordinator(
                     pendingGroupAcceptEngineProvisionKeys.remove(provisionKey)
                     val live = sessions[session.id] ?: return@runOnCoordinator
                     if (live.type != SessionType.GROUP) return@runOnCoordinator
+                    if (!allowsGroupMediaNegotiation(live, allowResuming = true)) {
+                        logGroupMediaSuppressed(live, "acceptGroupEngine.onReady")
+                        return@runOnCoordinator
+                    }
                     if (live.accepted && live.meshCompletedModules.contains(moduleId)) return@runOnCoordinator
 
                     log(
@@ -5655,6 +5669,10 @@ class TalkbackCoordinator(
         }
         val session = sessions[sessionId] ?: return 0
         if (session.type != SessionType.GROUP) return 0
+        if (!allowsGroupBackgroundMediaNegotiation(session)) {
+            logGroupMediaSuppressed(session, "sendGroupMeshInvitesInternal")
+            return 0
+        }
         if (invitees.isEmpty()) return 0
 
         val local = session.local
@@ -5817,6 +5835,10 @@ class TalkbackCoordinator(
         val sessionId = session.id
         val moduleId = remote.moduleId.value
         val channelId = session.channelId ?: return false
+        if (!allowsGroupBackgroundMediaNegotiation(session)) {
+            logGroupMediaSuppressed(session, "dispatchGroupInviteAfterEngineProvision")
+            return false
+        }
         val provisionKey =
             GroupInviteExecutionSupport.provisionKey(sessionId, moduleId).storageKey()
 
@@ -5892,7 +5914,8 @@ class TalkbackCoordinator(
             sessionId = sessionId,
             stillNeeded = ::inviteStillNeeded,
             onReady = { engine ->
-                runOnCoordinator {
+                val deliver = deliver@{
+                    runOnCoordinator {
                     pendingGroupInviteEngineProvisionKeys.remove(provisionKey)
                     val live = sessions[sessionId] ?: return@runOnCoordinator
                     if (live.type != SessionType.GROUP) return@runOnCoordinator
@@ -5968,6 +5991,12 @@ class TalkbackCoordinator(
                         completeGroupMesh(live)
                     }
                     emitGroupTopologySnapshot(TopologySnapshotReason.MESH_OFFERED, live)
+                    }
+                }
+                if (holdGroupInviteEngineForTest) {
+                    heldGroupInviteEngineContinuations.add(deliver)
+                } else {
+                    deliver()
                 }
             },
             onFailed = {
@@ -5994,6 +6023,10 @@ class TalkbackCoordinator(
             return 0
         }
         if (session.type != SessionType.GROUP) return 0
+        if (!allowsGroupBackgroundMediaNegotiation(session)) {
+            logGroupMediaSuppressed(session, "reconnectExistingGroupMeshPeers")
+            return 0
+        }
         val channelId = session.channelId ?: return 0
         if (isMeshRepairSuppressed(channelId)) return 0
         var sent = 0
@@ -8922,6 +8955,10 @@ class TalkbackCoordinator(
         gplbPcUnavailableRecovery: Boolean = false,
     ): Int {
         if (session.type != SessionType.GROUP) return 0
+        if (!allowsGroupBackgroundMediaNegotiation(session)) {
+            logGroupMediaSuppressed(session, "issuePairwiseMeshAdmissionInvite")
+            return 0
+        }
         val moduleId = remote.moduleId.value
         if (!PairwiseMeshAdmissionActivationSupport.shouldUsePairwiseAdmissionInvite(
                 session,
@@ -9877,6 +9914,63 @@ class TalkbackCoordinator(
         sessionMediaEngines(session).any { it.isCapturing() }
     }
 
+    internal fun testLocalMicTrackEnabled(sessionId: String): Boolean = runOnCoordinatorSync {
+        val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+        sessionMediaEngines(session).any { it.localMicTrackEnabled() }
+    }
+
+    internal fun testLocalMicTrackId(sessionId: String): String = runOnCoordinatorSync {
+        val session = sessions[sessionId] ?: return@runOnCoordinatorSync "none"
+        sessionMediaEngines(session).firstOrNull()?.localMicTrackId() ?: "none"
+    }
+
+    internal fun testGroupMicTrackEnabled(moduleId: String): Boolean = runOnCoordinatorSync {
+        mediaRegistry.getGroup(moduleId)?.localMicTrackEnabled() ?: false
+    }
+
+    internal fun testGroupMicTrackId(moduleId: String): String = runOnCoordinatorSync {
+        mediaRegistry.getGroup(moduleId)?.localMicTrackId() ?: "none"
+    }
+
+    internal fun testStopGroupCapture(sessionId: String): Boolean = runOnCoordinatorSync {
+        val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+        if (session.type != SessionType.GROUP) return@runOnCoordinatorSync false
+        stopSessionCapture(session)
+        true
+    }
+
+    internal fun testHoldGroupInviteEngine(hold: Boolean) = runOnCoordinatorSync {
+        holdGroupInviteEngineForTest = hold
+    }
+
+    internal fun testHeldGroupInviteEngineCount(): Int = heldGroupInviteEngineContinuations.size
+
+    internal fun testReleaseNextHeldGroupInviteEngine(): Boolean {
+        val next = heldGroupInviteEngineContinuations.poll() ?: return false
+        next()
+        return true
+    }
+
+    internal fun testDeliverGroupResyncRequest(
+        from: EndpointAddress,
+        to: EndpointAddress,
+        sessionId: String,
+        channelId: String,
+    ) = runOnCoordinatorSync {
+        val envelope = buildSignedEnvelope(
+            SignalType.GROUP_RESYNC_REQUEST,
+            from,
+            to,
+            sessionId,
+            GroupResyncRequestPayload(channelId, 0L).encode(),
+        )
+        handleGroupResyncRequest(envelope, resolvePeerForModule(from.moduleId.value) ?: return@runOnCoordinatorSync)
+    }
+
+    internal fun testEmitUnicastMediaStats() = runOnCoordinatorSync {
+        emitUnicastMediaStats()
+    }
+
     internal fun testCanPublishConferenceAudio(sessionId: String): Boolean = runOnCoordinatorSync {
         val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
         canPublishAudio(session)
@@ -10678,6 +10772,32 @@ class TalkbackCoordinator(
         sessions.values.filter { it.accepted }.map { it.id }.toSet()
     }
 
+    internal fun testSessionAccepted(sessionId: String): Boolean = runOnCoordinatorSync {
+        sessions[sessionId]?.accepted == true
+    }
+
+    internal fun testUnicastOfferLineageId(sessionId: String): String? = runOnCoordinatorSync {
+        mediaRegistry.getUnicast(sessionId)?.transportDiagnosticOfferLineageId
+    }
+
+    internal fun testClearUnicastOutstandingOfferLineage(sessionId: String): Boolean = runOnCoordinatorSync {
+        val engine = mediaRegistry.getUnicast(sessionId) as? com.talkback.core.webrtc.StubWebRtcAudioEngine
+            ?: return@runOnCoordinatorSync false
+        engine.clearOutstandingOfferLineageForTest()
+        true
+    }
+
+    internal fun testDeliverCallAccept(
+        from: EndpointAddress,
+        to: EndpointAddress?,
+        sessionId: String,
+        payload: String,
+    ) = runOnCoordinatorSync {
+        handleCallAccept(
+            buildSignedEnvelope(SignalType.CALL_ACCEPT, from, to, sessionId, payload)
+        )
+    }
+
     internal fun testPreviewPairwiseMeshAdmissionActivation(
         sessionId: String,
         remoteModuleId: String
@@ -11242,6 +11362,7 @@ class TalkbackCoordinator(
 
         val engine = unicastEngine(session)
         wireIceCallback(session, remote.moduleId.value, engine)
+        engine.transportDiagnosticOfferLineageId = unicastOfferLineageId(session.id)
         val offer = engine.createOffer()
         drainPendingIce(sessionId, remote.moduleId.value, engine)
         sendSignal(
@@ -11945,18 +12066,61 @@ class TalkbackCoordinator(
         acceptInviteWithSdp(signal.sessionId, fromPeer, local, remote, signal.payload)
     }
 
+    private fun unicastOfferLineageId(sessionId: String): String = "UC:$sessionId"
+
     private fun handleCallAccept(signal: SignalEnvelope) {
-        sessions[signal.sessionId]?.let { it.accepted = true }
-        val session = sessions[signal.sessionId] ?: return
-        val remote = signal.from
-        val engine = unicastEngine(session)
-        engine.applyRemoteAnswer(signal.payload, politeForInviteAnswer())
-        drainPendingIce(session.id, remote.moduleId.value, engine)
-        if (session.type == SessionType.UNICAST) {
-            session.unicastPhase = UnicastCallPhase.CONNECTING
-            ensureUnicastDuplex(session)
-            updateSessionReceivePlayback(session)
+        val session = sessions[signal.sessionId]
+        if (session == null) {
+            log("Drop CALL_ACCEPT: unknown session ${signal.sessionId}")
+            return
         }
+        if (session.type != SessionType.UNICAST) {
+            log("${sessionTag(session)} Drop CALL_ACCEPT: not unicast")
+            return
+        }
+        if (!session.localInitiated) {
+            log("${sessionTag(session)} Drop CALL_ACCEPT: not local initiator")
+            return
+        }
+        val expectedRemote = session.remote
+        if (expectedRemote == null || signal.from != expectedRemote) {
+            log("${sessionTag(session)} Drop CALL_ACCEPT: from mismatch")
+            return
+        }
+        if (signal.to != session.local) {
+            log("${sessionTag(session)} Drop CALL_ACCEPT: to mismatch")
+            return
+        }
+        if (session.accepted) {
+            log("${sessionTag(session)} Ignore duplicate CALL_ACCEPT")
+            return
+        }
+        if (session.unicastPhase != UnicastCallPhase.CONNECTING) {
+            log("${sessionTag(session)} Drop CALL_ACCEPT: not waiting phase=${session.unicastPhase}")
+            return
+        }
+        val engine = mediaRegistry.getUnicast(session.id)
+        if (engine == null) {
+            log("${sessionTag(session)} Drop CALL_ACCEPT: unicast engine missing")
+            return
+        }
+        engine.transportDiagnosticOfferLineageId = unicastOfferLineageId(signal.sessionId)
+        val applied = try {
+            engine.applyRemoteAnswer(signal.payload, politeForInviteAnswer())
+            engine.negotiationSnapshot().remoteDescriptionType == "ANSWER"
+        } catch (t: Throwable) {
+            log("${sessionTag(session)} CALL_ACCEPT SRD failed: ${t.message}")
+            false
+        }
+        if (!applied) {
+            log("${sessionTag(session)} Drop CALL_ACCEPT: answer not applied")
+            return
+        }
+        drainPendingIce(session.id, signal.from.moduleId.value, engine)
+        session.accepted = true
+        session.unicastPhase = UnicastCallPhase.CONNECTING
+        ensureUnicastDuplex(session)
+        updateSessionReceivePlayback(session)
         log("${sessionTag(session)} Call accepted (remote)")
     }
 
@@ -13015,6 +13179,19 @@ class TalkbackCoordinator(
                     requestGroupResyncFromAuthority(existing)
                     return
                 }
+                if (!payload.sdp.isBlank() &&
+                    !allowsGroupMediaNegotiation(existing, allowResuming = true)
+                ) {
+                    logGroupMediaSuppressed(existing, "handleGroupInvite")
+                    sendGroupBusyReject(
+                        fromPeer,
+                        callee,
+                        caller,
+                        signal.sessionId,
+                        existing
+                    )
+                    return
+                }
                 if (acceptGroupInviteReconnect(existing, signal, fromPeer, payload)) {
                     return
                 }
@@ -13972,6 +14149,13 @@ class TalkbackCoordinator(
             }
         }
         val session = sessions[signal.sessionId]
+        if (session != null &&
+            session.type == SessionType.GROUP &&
+            !allowsGroupMediaNegotiation(session, allowResuming = true)
+        ) {
+            logGroupMediaSuppressed(session, "handleGroupJoin")
+            return
+        }
         if (session == null) {
             pendingGroupJoinsBySession
                 .getOrPut(signal.sessionId) { mutableListOf() }
@@ -18940,6 +19124,10 @@ class TalkbackCoordinator(
     }
 
     private fun completeGroupMesh(session: TalkbackSession) {
+        if (!allowsGroupMediaNegotiation(session, allowResuming = true)) {
+            logGroupMediaSuppressed(session, "completeGroupMesh")
+            return
+        }
         if (session.type == SessionType.CONFERENCE && session.mediaTopology == GroupMediaTopology.ANCHOR) {
             realizeAdmittedConferenceMediaEdges(session)
             return
@@ -19380,6 +19568,19 @@ class TalkbackCoordinator(
                     channelId = channelId,
                 )
             )
+            return
+        }
+        if (!allowsGroupBackgroundMediaNegotiation(session)) {
+            log(
+                GroupLatePeerInviteDiagnosticLog.ensureCanonicalSkipped(
+                    moduleId,
+                    "SESSION_NOT_ACTIVE",
+                    sessionId = session.id,
+                    channelId = channelId,
+                    detail = "disposition=${session.disposition}",
+                )
+            )
+            logGroupMediaSuppressed(session, "ensureCanonicalMemberPresent")
             return
         }
         if (!isMembershipAuthority(session)) {
@@ -20705,6 +20906,10 @@ class TalkbackCoordinator(
     }
 
     private fun offerGroupMeshJoin(session: TalkbackSession, targetModuleId: ModuleId) {
+        if (!allowsGroupMediaNegotiation(session, allowResuming = true)) {
+            logGroupMediaSuppressed(session, "offerGroupMeshJoin")
+            return
+        }
         if (session.type == SessionType.CONFERENCE &&
             !mayCreateConferenceOffer(session, targetModuleId.value)
         ) {
@@ -20842,6 +21047,15 @@ class TalkbackCoordinator(
         meshPeer: Boolean,
         engine: WebRtcAudioEngine
     ) {
+        val live = sessions[session.id]
+        if (live == null || live !== session) {
+            logGroupMediaSuppressed(session, "offerGroupMeshJoinSignaling.stale")
+            return
+        }
+        if (!allowsGroupMediaNegotiation(live, allowResuming = true)) {
+            logGroupMediaSuppressed(live, "offerGroupMeshJoinSignaling")
+            return
+        }
         if (session.type == SessionType.GROUP) {
             // Re-evaluate after engine provision: several callers may have been coalesced onto one
             // engine release, and each continuation would otherwise mint a new offer lineage on the
@@ -20952,6 +21166,12 @@ class TalkbackCoordinator(
         sessions.values
             .filter { it.type.isMeshSession() && it.accepted }
             .forEach { session ->
+                if (session.type == SessionType.GROUP &&
+                    !allowsGroupBackgroundMediaNegotiation(session)
+                ) {
+                    logGroupMediaSuppressed(session, "retryIncompleteGroupMesh")
+                    return@forEach
+                }
                 completeGroupMesh(session)
                 drainPendingGroupJoins(session.id)
             }
@@ -27717,6 +27937,38 @@ class TalkbackCoordinator(
             )
         }
         return ok
+    }
+
+    private fun emitUnicastMediaStats() {
+        sessions.values
+            .filter {
+                it.type == SessionType.UNICAST &&
+                    it.accepted &&
+                    it.unicastPhase == UnicastCallPhase.CONNECTED
+            }
+            .forEach { session ->
+                val engine = mediaRegistry.getUnicast(session.id) ?: return@forEach
+                engine.refreshAudioLevel()
+                val snap = engine.mediaContinuitySnapshot()
+                val prev = lastUnicastMediaStats.put(session.id, snap)
+                val peer = session.remote?.moduleId?.value ?: "unknown"
+                log(
+                    "UNICAST_MEDIA_STATS session=${session.id} peer=$peer " +
+                        "ice=${snap.ice} pc=${snap.pc} capturing=${snap.capturing} muted=${snap.muted} " +
+                        "micTrackEnabled=${snap.micTrackEnabled} remoteTrackEnabled=${snap.remoteTrackEnabled} " +
+                        "micTrackId=${snap.micTrackId} " +
+                        "txBytesDelta=${snap.txBytes - (prev?.txBytes ?: snap.txBytes)} " +
+                        "rxBytesDelta=${snap.rxBytes - (prev?.rxBytes ?: snap.rxBytes)} " +
+                        "txPacketsDelta=${snap.txPackets - (prev?.txPackets ?: snap.txPackets)} " +
+                        "rxPacketsDelta=${snap.rxPackets - (prev?.rxPackets ?: snap.rxPackets)} " +
+                        "localAudioLevel=${snap.localAudioLevel} remoteAudioLevel=${snap.remoteAudioLevel} " +
+                        "txAudioEnergyDelta=${snap.txAudioEnergy - (prev?.txAudioEnergy ?: snap.txAudioEnergy)} " +
+                        "rxAudioEnergyDelta=${snap.rxAudioEnergy - (prev?.rxAudioEnergy ?: snap.rxAudioEnergy)}"
+                )
+            }
+        lastUnicastMediaStats.keys.retainAll(
+            sessions.values.filter { it.type == SessionType.UNICAST }.map { it.id }.toSet()
+        )
     }
 
 }

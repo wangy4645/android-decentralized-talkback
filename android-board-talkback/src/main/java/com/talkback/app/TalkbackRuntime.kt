@@ -719,6 +719,18 @@ class TalkbackRuntime(
     internal fun testIsSessionCapturing(sessionId: String): Boolean =
         coordinator.testIsSessionCapturing(sessionId)
 
+    internal fun testLocalMicTrackEnabled(sessionId: String): Boolean =
+        coordinator.testLocalMicTrackEnabled(sessionId)
+
+    internal fun testLocalMicTrackId(sessionId: String): String =
+        coordinator.testLocalMicTrackId(sessionId)
+
+    internal fun testGroupMicTrackEnabled(moduleId: String): Boolean =
+        coordinator.testGroupMicTrackEnabled(moduleId)
+
+    internal fun testGroupMicTrackId(moduleId: String): String =
+        coordinator.testGroupMicTrackId(moduleId)
+
     internal fun testHasGroupEngine(moduleId: String): Boolean =
         coordinator.testHasGroupEngine(moduleId)
 
@@ -727,6 +739,48 @@ class TalkbackRuntime(
 
     internal fun testReleaseGroupEngine(moduleId: String): Boolean =
         coordinator.testReleaseGroupEngine(moduleId)
+
+    internal fun testStopGroupCapture(sessionId: String): Boolean =
+        coordinator.testStopGroupCapture(sessionId)
+
+    internal fun testHoldGroupInviteEngine(hold: Boolean) {
+        runCatching { coordinator.testHoldGroupInviteEngine(hold) }
+    }
+
+    internal fun testHeldGroupInviteEngineCount(): Int =
+        runCatching { coordinator.testHeldGroupInviteEngineCount() }.getOrDefault(0)
+
+    internal fun testReleaseNextHeldGroupInviteEngine(): Boolean =
+        runCatching { coordinator.testReleaseNextHeldGroupInviteEngine() }.getOrDefault(false)
+
+    internal fun testDeliverGroupResyncRequest(
+        from: EndpointAddress,
+        to: EndpointAddress,
+        sessionId: String,
+        channelId: String,
+    ) {
+        runCatching { coordinator.testDeliverGroupResyncRequest(from, to, sessionId, channelId) }
+    }
+
+    internal fun testEmitUnicastMediaStats() {
+        runCatching { coordinator.testEmitUnicastMediaStats() }
+    }
+
+    internal fun testSessionAccepted(sessionId: String): Boolean =
+        coordinator.testSessionAccepted(sessionId)
+
+    internal fun testUnicastOfferLineageId(sessionId: String): String? =
+        coordinator.testUnicastOfferLineageId(sessionId)
+
+    internal fun testClearUnicastOutstandingOfferLineage(sessionId: String): Boolean =
+        coordinator.testClearUnicastOutstandingOfferLineage(sessionId)
+
+    internal fun testDeliverCallAccept(
+        from: EndpointAddress,
+        to: EndpointAddress?,
+        sessionId: String,
+        payload: String,
+    ) = coordinator.testDeliverCallAccept(from, to, sessionId, payload)
 
     internal fun testCanPublishConferenceAudio(sessionId: String): Boolean =
         coordinator.testCanPublishConferenceAudio(sessionId)

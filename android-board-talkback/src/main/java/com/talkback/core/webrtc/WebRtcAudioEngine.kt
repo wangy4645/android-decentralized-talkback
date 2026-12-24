@@ -25,6 +25,21 @@ interface WebRtcAudioEngine {
     fun stopCapture()
     fun isCapturing(): Boolean = false
     fun setMuted(muted: Boolean)
+
+    /** Actual local microphone sender track enabled state for this PC. */
+    fun localMicTrackEnabled(): Boolean = false
+
+    fun localMicTrackId(): String = "none"
+
+    fun mediaContinuitySnapshot(): MediaContinuitySnapshot = MediaContinuitySnapshot(
+        ice = iceConnectionState(),
+        capturing = isCapturing(),
+        micTrackEnabled = localMicTrackEnabled(),
+        remoteTrackEnabled = isRemotePlaybackEnabled(),
+        micTrackId = localMicTrackId(),
+        localAudioLevel = outboundAudioLevel(),
+        remoteAudioLevel = inboundAudioLevel(),
+    )
     /** Optional trace tag set by coordinator (session id). */
     var playbackDiagnosticTag: String?
         get() = null

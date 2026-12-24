@@ -172,7 +172,7 @@ class RealWebRtcAudioEngine(
             )
         )
         SharedLocalAudio.notePeerAttached()
-        localAudioTrack.setEnabled(false)
+        setLocalMicTrackEnabled(false, "PC_CREATE")
         // Seed SCTP into the first offer/answer so negotiated bulk DC can reach OPEN.
         bulkDataChannelSeam.openOutbound(peerConnection)
         refreshProgramSenderSnapshot()
@@ -459,14 +459,48 @@ class RealWebRtcAudioEngine(
 
     override fun isCapturing(): Boolean = capturing.get()
 
+    override fun localMicTrackEnabled(): Boolean =
+        runCatching { localAudioTrack.enabled() }.getOrDefault(false)
+
+    override fun localMicTrackId(): String =
+        runCatching { localAudioTrack.id() }.getOrDefault("none")
+
+    @Volatile
+    private var muted = false
+
+    private fun setLocalMicTrackEnabled(enabled: Boolean, reason: String) {
+        val previous = runCatching { localAudioTrack.enabled() }.getOrDefault(!enabled)
+        localAudioTrack.setEnabled(enabled)
+        if (previous != enabled) {
+            TalkbackLog.i(
+                "MIC_TRACK_STATE scope=${diagnosticScope()} session=${diagnosticSession()} " +
+                    "peer=${observedModuleId ?: "unknown"} trackId=${localMicTrackId()} " +
+                    "enabled=$enabled reason=$reason"
+            )
+        }
+    }
+
+    private fun diagnosticScope(): String {
+        val lineage = transportDiagnosticOfferLineageId
+        return when {
+            lineage?.startsWith("UC:") == true -> "UNICAST"
+            lineage?.startsWith("GM") == true -> "GROUP"
+            lineage?.startsWith("CR") == true -> "CONFERENCE"
+            else -> playbackDiagnosticTag?.substringBefore("|") ?: "UNKNOWN"
+        }
+    }
+
+    private fun diagnosticSession(): String =
+        playbackDiagnosticTag?.substringAfter("|", playbackDiagnosticTag ?: "unknown") ?: "unknown"
+
     private fun applyCaptureEnabled(enabled: Boolean) {
         when (programRelayMode) {
             ProgramRelayMode.MICROPHONE -> {
-                localAudioTrack.setEnabled(enabled)
+                setLocalMicTrackEnabled(enabled && !muted, if (enabled) "START_CAPTURE" else "STOP_CAPTURE")
                 programAudioTrack?.setEnabled(false)
             }
             ProgramRelayMode.PROGRAM -> {
-                localAudioTrack.setEnabled(false)
+                setLocalMicTrackEnabled(false, "PROGRAM_MODE")
                 ensureProgramTrack()
                 programAudioTrack?.setEnabled(enabled)
             }
@@ -477,8 +511,9 @@ class RealWebRtcAudioEngine(
     override fun setMuted(muted: Boolean) {
         warnJni("setMuted")
         if (released) return
+        this.muted = muted
         if (muted) {
-            localAudioTrack.setEnabled(false)
+            setLocalMicTrackEnabled(false, "MUTE")
             programAudioTrack?.setEnabled(false)
         } else if (capturing.get()) {
             applyCaptureEnabled(true)
@@ -643,7 +678,7 @@ class RealWebRtcAudioEngine(
         clearNegotiationSettling()
         inboundLevel = 0f
         outboundLevel = 0f
-        localAudioTrack.setEnabled(false)
+        setLocalMicTrackEnabled(false, "PC_RELEASE")
         detachAllInboundSinkBridges()
         remoteAudioTracks.forEach { it.setEnabled(false) }
         remoteAudioTracks.clear()
@@ -662,6 +697,7 @@ class RealWebRtcAudioEngine(
         runCatching { peerConnection.close() }
         runCatching { peerConnection.dispose() }
         MediaObservabilityLog.pcCloseExit(moduleTag)
+        SharedLocalAudio.releaseLocalTrack(localAudioTrack)
         SharedLocalAudio.notePeerDetached()
         WebRtcSharedFactory.release(moduleTag)
     }
@@ -706,6 +742,27 @@ class RealWebRtcAudioEngine(
 
     override fun outboundAudioLevel(): Float = outboundLevel
 
+    override fun mediaContinuitySnapshot(): MediaContinuitySnapshot {
+        val snap = negotiationSnapshot()
+        return MediaContinuitySnapshot(
+            ice = iceConnectionStateName,
+            pc = snap.connectionState,
+            capturing = capturing.get(),
+            muted = muted,
+            micTrackEnabled = localMicTrackEnabled(),
+            remoteTrackEnabled = remotePlaybackEnabled,
+            micTrackId = localMicTrackId(),
+            txBytes = txBytes,
+            rxBytes = rxBytes,
+            txPackets = txPackets,
+            rxPackets = rxPackets,
+            localAudioLevel = outboundLevel,
+            remoteAudioLevel = inboundLevel,
+            txAudioEnergy = txAudioEnergy,
+            rxAudioEnergy = rxAudioEnergy,
+        )
+    }
+
     override fun iceConnectionState(): String = iceConnectionStateName
 
     override fun diagnosticPeerConnectionHash(): Int? =
@@ -737,18 +794,54 @@ class RealWebRtcAudioEngine(
         TalkbackLog.i("WEBRTC_NEGOTIATION tag=$tag $fields${ConferenceRealizationLineage.negotiationSuffix()}")
     }
 
+    @Volatile
+    private var txBytes = 0L
+    @Volatile
+    private var rxBytes = 0L
+    @Volatile
+    private var txPackets = 0L
+    @Volatile
+    private var rxPackets = 0L
+    @Volatile
+    private var txAudioEnergy = 0.0
+    @Volatile
+    private var rxAudioEnergy = 0.0
+
     private fun applyStatsReport(report: RTCStatsReport) {
         var inbound = 0.0
         var outbound = 0.0
+        var nextTxBytes = 0L
+        var nextRxBytes = 0L
+        var nextTxPackets = 0L
+        var nextRxPackets = 0L
+        var nextTxEnergy = 0.0
+        var nextRxEnergy = 0.0
         report.statsMap.values.forEach { stat ->
             if (!stat.isAudioKind()) return@forEach
             when (stat.type) {
-                "inbound-rtp" -> stat.readAudioLevel()?.let { inbound = maxOf(inbound, it) }
-                "outbound-rtp", "media-source" -> stat.readAudioLevel()?.let { outbound = maxOf(outbound, it) }
+                "inbound-rtp" -> {
+                    stat.readAudioLevel()?.let { inbound = maxOf(inbound, it) }
+                    nextRxBytes += stat.readLong("bytesReceived")
+                    nextRxPackets += stat.readLong("packetsReceived")
+                    nextRxEnergy += stat.readDouble("totalAudioEnergy")
+                }
+                "outbound-rtp" -> {
+                    stat.readAudioLevel()?.let { outbound = maxOf(outbound, it) }
+                    nextTxBytes += stat.readLong("bytesSent")
+                    nextTxPackets += stat.readLong("packetsSent")
+                    nextTxEnergy += stat.readDouble("totalAudioEnergy")
+                }
+                "media-source" -> stat.readAudioLevel()?.let { outbound = maxOf(outbound, it) }
             }
         }
         inboundLevel = smoothLevel(inboundLevel, inbound.toFloat())
         outboundLevel = smoothLevel(outboundLevel, outbound.toFloat())
+        txBytes = nextTxBytes
+        rxBytes = nextRxBytes
+        txPackets = nextTxPackets
+        rxPackets = nextRxPackets
+        txAudioEnergy = nextTxEnergy
+        rxAudioEnergy = nextRxEnergy
     }
 
     private fun smoothLevel(current: Float, raw: Float): Float {
@@ -763,6 +856,12 @@ class RealWebRtcAudioEngine(
 
     private fun RTCStats.readAudioLevel(): Double? =
         (members["audioLevel"] as? Number)?.toDouble()?.coerceIn(0.0, 1.0)
+
+    private fun RTCStats.readLong(key: String): Long =
+        (members[key] as? Number)?.toLong() ?: 0L
+
+    private fun RTCStats.readDouble(key: String): Double =
+        (members[key] as? Number)?.toDouble() ?: 0.0
 
     /**
      * Must run inside the SRD transaction: flipping the flag and draining the candidates it
@@ -1121,7 +1220,7 @@ class RealWebRtcAudioEngine(
                 "factoryHash=${System.identityHashCode(peerConnectionFactory)} " +
                 "thread=${thread.name} tid=${thread.id}$observerField$resultField$errorField" +
                 "$waitField$holdField$elapsedField " +
-                "trackId=${SharedLocalAudio.trackId()} " +
+                "trackId=${localMicTrackId()} " +
                 "attachedPcCount=${SharedLocalAudio.attachedPcCount()}" +
                 ConferenceRealizationLineage.negotiationSuffix()
         )

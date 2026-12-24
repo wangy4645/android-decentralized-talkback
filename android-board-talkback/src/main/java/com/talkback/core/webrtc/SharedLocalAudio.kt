@@ -6,28 +6,45 @@ import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnectionFactory
 
 /**
- * One local microphone capture shared by all PeerConnections in the process.
- * Avoids multiple AudioSource instances competing in mesh conferences.
+ * One local microphone capture source shared by all PeerConnections.
+ * Each PC receives its own [AudioTrack] so enable/disable/release cannot
+ * mute or dispose another session's sender.
  */
 internal object SharedLocalAudio {
     private val lock = Any()
     private var audioSource: AudioSource? = null
-    private var localTrack: AudioTrack? = null
+    private val tracks = mutableListOf<AudioTrack>()
     private var attachedPcCount = 0
+    private var nextTrackSeq = 0
 
     fun acquireLocalTrack(factory: PeerConnectionFactory): AudioTrack {
         synchronized(lock) {
-            if (localTrack == null) {
+            val source = audioSource ?: run {
                 val constraints = MediaConstraints().apply {
                     mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
                 }
-                audioSource = factory.createAudioSource(constraints)
-                localTrack = factory.createAudioTrack("tb_shared_audio", requireNotNull(audioSource))
-                localTrack?.setEnabled(false)
+                factory.createAudioSource(constraints).also { audioSource = it }
             }
-            return requireNotNull(localTrack)
+            val trackId = "tb_mic_${nextTrackSeq++}"
+            val track = factory.createAudioTrack(trackId, source)
+            track.setEnabled(false)
+            tracks.add(track)
+            return track
+        }
+    }
+
+    fun releaseLocalTrack(track: AudioTrack?) {
+        if (track == null) return
+        synchronized(lock) {
+            runCatching { track.setEnabled(false) }
+            runCatching { track.dispose() }
+            tracks.removeAll { it === track }
+            if (tracks.isEmpty()) {
+                runCatching { audioSource?.dispose() }
+                audioSource = null
+            }
         }
     }
 
@@ -41,19 +58,19 @@ internal object SharedLocalAudio {
         }
     }
 
-    fun trackId(): String = synchronized(lock) {
-        localTrack?.id() ?: "none"
-    }
-
     fun attachedPcCount(): Int = synchronized(lock) { attachedPcCount }
+
+    fun liveTrackCount(): Int = synchronized(lock) { tracks.size }
 
     fun release() {
         synchronized(lock) {
             attachedPcCount = 0
-            runCatching { localTrack?.setEnabled(false) }
-            runCatching { localTrack?.dispose() }
+            tracks.forEach { track ->
+                runCatching { track.setEnabled(false) }
+                runCatching { track.dispose() }
+            }
+            tracks.clear()
             runCatching { audioSource?.dispose() }
-            localTrack = null
             audioSource = null
         }
     }

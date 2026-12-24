@@ -106,6 +106,53 @@ class SrdAdmissionDecisionTest {
     }
 
     @Test
+    fun u01_matchingUnicastLineageIsAdmitted() {
+        val decision = SrdAdmissionDecision.evaluate(
+            validAnswer().copy(
+                outstandingOfferLineageId = "UC:207aee98",
+                answerOfferLineageId = "UC:207aee98",
+            )
+        )
+        assertTrue(decision.violations.toString(), decision.admit)
+        assertTrue(decision.answerMatchesOutstandingOffer)
+    }
+
+    @Test
+    fun u02_dualNullLineageIsRejected() {
+        val decision = SrdAdmissionDecision.evaluate(
+            validAnswer().copy(outstandingOfferLineageId = null, answerOfferLineageId = null)
+        )
+        assertFalse(decision.admit)
+        assertTrue(SrdAdmissionDecision.STALE_OR_MISMATCHED_ANSWER in decision.violations)
+    }
+
+    @Test
+    fun u03_oneSidedNullLineageIsRejected() {
+        val outstandingOnly = SrdAdmissionDecision.evaluate(
+            validAnswer().copy(outstandingOfferLineageId = "UC:call", answerOfferLineageId = null)
+        )
+        val answerOnly = SrdAdmissionDecision.evaluate(
+            validAnswer().copy(outstandingOfferLineageId = null, answerOfferLineageId = "UC:call")
+        )
+        assertFalse(outstandingOnly.admit)
+        assertFalse(answerOnly.admit)
+        assertTrue(SrdAdmissionDecision.STALE_OR_MISMATCHED_ANSWER in outstandingOnly.violations)
+        assertTrue(SrdAdmissionDecision.STALE_OR_MISMATCHED_ANSWER in answerOnly.violations)
+    }
+
+    @Test
+    fun u09_groupAndConferenceLineageMismatchIsRejected() {
+        val group = SrdAdmissionDecision.evaluate(
+            validAnswer().copy(outstandingOfferLineageId = "GM2", answerOfferLineageId = "GM1")
+        )
+        val conference = SrdAdmissionDecision.evaluate(
+            validAnswer().copy(outstandingOfferLineageId = "CR2", answerOfferLineageId = "CR1")
+        )
+        assertFalse(group.admit)
+        assertFalse(conference.admit)
+    }
+
+    @Test
     fun unknownCorrelationDoesNotManufactureViolations() {
         val decision = SrdAdmissionDecision.evaluate(
             validAnswer().copy(
