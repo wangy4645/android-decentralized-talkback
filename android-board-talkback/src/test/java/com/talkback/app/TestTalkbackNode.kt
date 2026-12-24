@@ -12,6 +12,8 @@ import com.talkback.core.network.SelectedOperationalNetworkRegistry
 import com.talkback.core.signaling.InMemorySignalingChannel
 import com.talkback.core.signaling.InMemorySignalingHub
 import com.talkback.core.signaling.PeerTarget
+import com.talkback.core.ptt.FloorRequestVersionSource
+import com.talkback.core.ptt.ReservedSegmentFloorRequestVersionSource
 import com.talkback.core.webrtc.WebRtcNetworkBridgeInstall
 
 class TestTalkbackNode(
@@ -35,6 +37,7 @@ class TestTalkbackNode(
     discoveryService: FixedDiscoveryService? = null,
     gbcTrustWiring: com.talkback.core.session.gbc.wiring.GbcTrustWiring =
         com.talkback.core.session.gbc.wiring.TestGbcTrustWiring(),
+    floorRequestVersionSource: FloorRequestVersionSource? = null,
 ) {
     val logs = mutableListOf<String>()
     val channel = InMemorySignalingChannel(hub, TEST_HOST, port)
@@ -64,6 +67,8 @@ class TestTalkbackNode(
         gbcTrustWiring = gbcTrustWiring,
         onLog = { msg -> synchronized(logs) { logs.add(msg) } },
         selectedOperationalNetworkRegistry = sharedOperationalNetworkRegistry(context),
+        floorRequestVersionSource =
+            floorRequestVersionSource ?: sharedFloorRequestVersionSourceForTest(),
     )
 
     val localEndpoint = EndpointAddress(moduleId, EndpointId("E01"))
@@ -80,6 +85,10 @@ class TestTalkbackNode(
 
     fun refreshDiscovery() {
         discovery.publishNow()
+    }
+
+    fun replaceDiscoveryPeers(peers: List<ModulePresence>) {
+        discovery.replacePeers(peers)
     }
 
     fun waitForLog(timeoutMs: Long = 5_000L, predicate: (String) -> Boolean): Boolean {
@@ -105,6 +114,8 @@ class TestTalkbackNode(
     }
 
     fun hasLog(predicate: (String) -> Boolean): Boolean = synchronized(logs) { logs.any(predicate) }
+
+    fun snapshotLogs(): List<String> = synchronized(logs) { logs.toList() }
 
     companion object {
         const val TEST_HOST = "127.0.0.1"
@@ -145,6 +156,19 @@ class TestTalkbackNode(
         }
 
         fun peerTarget(port: Int): PeerTarget = PeerTarget(TEST_HOST, port)
+
+        @Volatile
+        private var sharedFloorRequestVersionSource: ReservedSegmentFloorRequestVersionSource? = null
+
+        @Synchronized
+        fun sharedFloorRequestVersionSourceForTest(): ReservedSegmentFloorRequestVersionSource =
+            sharedFloorRequestVersionSource
+                ?: FloorRequestVersionSources.createInMemoryForTests().also { sharedFloorRequestVersionSource = it }
+
+        @Synchronized
+        fun resetSharedFloorRequestVersionSourceForTest() {
+            sharedFloorRequestVersionSource = null
+        }
     }
 }
 

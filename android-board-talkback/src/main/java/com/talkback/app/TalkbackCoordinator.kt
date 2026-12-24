@@ -611,6 +611,7 @@ class TalkbackCoordinator(
         { TransportCapabilitySnapshot(linkQualification = LinkQualificationState.BIDIRECTIONAL_READY) },
     private val peerEdgeSignalingReadiness: PeerEdgeSignalingReadiness? = null,
     private val gbcTrustWiring: GbcTrustWiring,
+    private val floorRequestVersionSource: com.talkback.core.ptt.FloorRequestVersionSource,
     private val onLog: ((String) -> Unit)? = null
 ) {
     @Volatile
@@ -2463,7 +2464,6 @@ class TalkbackCoordinator(
     /** Last application HELLO received from a remote module (liveness only; not discovery). */
     private val moduleLastHelloMs = ConcurrentHashMap<String, Long>()
     /** Monotonic PTT request sequence per channel+module; survives local session recreation. */
-    private val floorLocalRequestSequenceByChannelModule = ConcurrentHashMap<String, Long>()
     /** Primary endpoint id learned from HELLO; kept after module goes offline. */
     private val lastKnownPrimaryEndpointByModule = ConcurrentHashMap<String, String>()
     private val staticPeers = CopyOnWriteArrayList<StaticPeerEntry>()
@@ -6493,23 +6493,37 @@ class TalkbackCoordinator(
                 return
             }
         }
+        val localIdentity = groupLocalIdentity(session)
+        val wireAdmissionId =
+            if (session.type == SessionType.GROUP) localActiveFloorAdmissionId(session) else null
+        val requestVersion =
+            try {
+                nextLocalFloorRequestVersion(session)
+            } catch (e: com.talkback.core.ptt.FloorRequestVersionPersistenceException) {
+                log(
+                    "FLOOR_VERSION_PERSIST_FAILED ${sessionTag(session)} sid=$sessionId " +
+                        "channel=${session.channelId ?: "-"} reason=${e.message}",
+                )
+                mediaPriorityGate.onPtt(false)
+                applyLiveVideoPriority()
+                return
+            }
         val reqState = session.ptt.onEvent(PttEvent.Press)
         if (reqState != PttState.REQUEST_FLOOR) {
             log(
                 "PTT_GATE ${sessionTag(session)} silent-return-state " +
                     "ptt=$reqState version=${session.floor.version()} epoch=${session.floor.epoch()}"
             )
+            mediaPriorityGate.onPtt(false)
+            applyLiveVideoPriority()
             return
         }
-        val localIdentity = groupLocalIdentity(session)
-        val wireAdmissionId =
-            if (session.type == SessionType.GROUP) localActiveFloorAdmissionId(session) else null
         val pending = session.floorOwner.beginRequest(
             session.id,
             localIdentity,
             priority,
             session.floor.epoch(),
-            nextLocalFloorRequestVersion(session),
+            requestVersion,
             admissionId = wireAdmissionId,
         )
         val traceId = FloorTrace.nextId()
@@ -9814,6 +9828,10 @@ class TalkbackCoordinator(
         session.floorAuthorityModuleId?.value ?: session.initiatorModuleId?.value
     }
 
+    internal fun testHasGroupEngine(moduleId: String): Boolean = runOnCoordinatorSync {
+        mediaRegistry.getGroup(moduleId) != null
+    }
+
     internal fun testIsSessionCapturing(sessionId: String): Boolean = runOnCoordinatorSync {
         val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
         sessionMediaEngines(session).any { it.isCapturing() }
@@ -9927,6 +9945,10 @@ class TalkbackCoordinator(
             )?.version
     }
 
+    internal fun testPendingFloorRequestVersion(sessionId: String): Long? = runOnCoordinatorSync {
+        sessions[sessionId]?.floorOwner?.pendingRequest()?.requestVersion
+    }
+
     internal fun testInjectFloorGranted(
         sessionId: String,
         authority: EndpointAddress,
@@ -9965,31 +9987,32 @@ class TalkbackCoordinator(
     internal fun testArmFloorRequest(sessionId: String): Long = runOnCoordinatorSync {
         val session = sessions[sessionId] ?: return@runOnCoordinatorSync -1L
         if (!session.type.usesFloorControl()) return@runOnCoordinatorSync -1L
-        val reqState = session.ptt.onEvent(PttEvent.Press)
-        if (reqState != PttState.REQUEST_FLOOR) return@runOnCoordinatorSync -1L
         val localIdentity = groupLocalIdentity(session)
         val wireAdmissionId =
             if (session.type == SessionType.GROUP) localActiveFloorAdmissionId(session) else null
+        val requestVersion =
+            try {
+                nextLocalFloorRequestVersion(session)
+            } catch (_: com.talkback.core.ptt.FloorRequestVersionPersistenceException) {
+                return@runOnCoordinatorSync -1L
+            }
+        val reqState = session.ptt.onEvent(PttEvent.Press)
+        if (reqState != PttState.REQUEST_FLOOR) return@runOnCoordinatorSync -1L
         val pending = session.floorOwner.beginRequest(
             session.id,
             localIdentity,
             EndpointPriority.NORMAL,
             session.floor.epoch(),
-            nextLocalFloorRequestVersion(session),
+            requestVersion,
             admissionId = wireAdmissionId,
         )
         pending.requestVersion
     }
 
-    private fun floorRequestSequenceKey(session: TalkbackSession): String {
+    private fun nextLocalFloorRequestVersion(session: TalkbackSession): Long {
         val channel = session.channelId ?: session.id
-        return "$channel|${localModuleId.value}"
+        return floorRequestVersionSource.next(channel, localModuleId.value)
     }
-
-    private fun nextLocalFloorRequestVersion(session: TalkbackSession): Long =
-        floorLocalRequestSequenceByChannelModule.compute(floorRequestSequenceKey(session)) { _, current ->
-            (current ?: 0L) + 1L
-        }!!
 
     internal fun testCancelFloorRequest(sessionId: String) = runOnCoordinatorSync {
         val session = sessions[sessionId] ?: return@runOnCoordinatorSync

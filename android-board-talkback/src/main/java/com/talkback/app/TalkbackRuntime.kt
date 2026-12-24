@@ -730,6 +730,9 @@ class TalkbackRuntime(
     internal fun testFloorRequestVersion(sessionId: String): Long? =
         coordinator.testFloorRequestVersion(sessionId)
 
+    internal fun testPendingFloorRequestVersion(sessionId: String): Long? =
+        coordinator.testPendingFloorRequestVersion(sessionId)
+
     internal fun testInjectFloorGranted(
         sessionId: String,
         authority: EndpointAddress,

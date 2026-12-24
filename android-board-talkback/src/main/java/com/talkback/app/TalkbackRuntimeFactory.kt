@@ -129,6 +129,7 @@ object TalkbackRuntimeFactory {
          * JVM multi-node tests share one process-global F8 registry instance; production leaves null.
          */
         selectedOperationalNetworkRegistry: SelectedOperationalNetworkRegistry? = null,
+        floorRequestVersionSource: com.talkback.core.ptt.FloorRequestVersionSource? = null,
     ): TalkbackRuntime {
         return createBundle(
             context = context,
@@ -143,6 +144,7 @@ object TalkbackRuntimeFactory {
             onLog = onLog,
             sharedEstablishmentProductionRuntime = sharedEstablishmentProductionRuntime,
             selectedOperationalNetworkRegistry = selectedOperationalNetworkRegistry,
+            floorRequestVersionSource = floorRequestVersionSource,
         ).runtime
     }
 
@@ -159,6 +161,7 @@ object TalkbackRuntimeFactory {
         onLog: ((String) -> Unit)? = null,
         sharedEstablishmentProductionRuntime: EstablishmentProductionComposition.EstablishmentProductionRuntime? = null,
         selectedOperationalNetworkRegistry: SelectedOperationalNetworkRegistry? = null,
+        floorRequestVersionSource: com.talkback.core.ptt.FloorRequestVersionSource? = null,
     ): TalkbackRuntimeBundle {
         val endpointRegistry = EndpointRegistry(config.localModuleId)
         val helloTargetProvider = DiscoveryPrrHelloTargetProvider(config.localModuleId)
@@ -263,6 +266,9 @@ object TalkbackRuntimeFactory {
             NsdModuleDiscoveryService(context)
         )
         resolvedDiscovery.onPresenceChanged { helloTargetProvider.updatePresence(it) }
+        val resolvedFloorRequestVersionSource =
+            floorRequestVersionSource
+                ?: FloorRequestVersionSources.production(context.applicationContext)
         val coordinatorConfig = TalkbackCoordinatorConfig(
             autoAcceptIncoming = config.autoAcceptIncoming,
             sessionIdleTimeoutMs = config.sessionIdleTimeoutMs,
@@ -344,7 +350,8 @@ object TalkbackRuntimeFactory {
             },
             peerEdgeSignalingReadiness = peerEdgeSignalingReadiness,
             gbcTrustWiring = resolvedGbcTrustWiring,
-            onLog = onLog
+            floorRequestVersionSource = resolvedFloorRequestVersionSource,
+            onLog = onLog,
         )
         val messageAttachRoot = java.io.File(context.filesDir, "message_attachments").apply { mkdirs() }
         coordinator.installBulkEndpointAttachmentStorage(

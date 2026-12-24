@@ -7,8 +7,10 @@ import com.talkback.core.model.ModuleId
  */
 class FixedDiscoveryService(
     private val localModuleId: ModuleId,
-    private val allPeers: List<ModulePresence>
+    allPeers: List<ModulePresence>
 ) : ModuleDiscoveryService {
+    @Volatile
+    private var allPeers: List<ModulePresence> = allPeers
     private var listener: ((List<ModulePresence>) -> Unit)? = null
 
     override fun start(localModule: ModuleId, signalingPort: Int) {
@@ -25,6 +27,11 @@ class FixedDiscoveryService(
     }
 
     fun publishNow() {
+        publish()
+    }
+
+    fun replacePeers(peers: List<ModulePresence>) {
+        allPeers = peers
         publish()
     }
 
