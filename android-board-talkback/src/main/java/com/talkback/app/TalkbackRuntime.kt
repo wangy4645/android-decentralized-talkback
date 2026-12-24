@@ -1125,8 +1125,14 @@ class TalkbackRuntime(
     internal fun testLocalFloorAdmissionState(sessionId: String): LocalFloorAdmissionState? =
         coordinator.testLocalFloorAdmissionState(sessionId)
 
+    internal fun testLocalAdmissionId(sessionId: String): String? =
+        coordinator.testLocalAdmissionId(sessionId)
+
     internal fun testActiveAdmissionId(sessionId: String, moduleId: String): String? =
         coordinator.testActiveAdmissionId(sessionId, moduleId)
+
+    internal fun testClearMemberAdmissionFact(sessionId: String, moduleId: String): Boolean =
+        coordinator.testClearMemberAdmissionFact(sessionId, moduleId)
 
     internal fun testGroupFloorControlObserved(sessionId: String): Boolean =
         coordinator.testGroupFloorControlObserved(sessionId)

@@ -178,6 +178,26 @@ class GroupFloorAdmissionSupportTest {
     }
 
     @Test
+    fun cycleConflict_reportsFirstRemoteIncumbentMismatch() {
+        val session = groupSession(rosterEpoch = 2L)
+        val incumbent = FloorAdmissionId.generate()
+        val incoming = FloorAdmissionId.generate()
+        session.memberFloorAdmissionByModule.getOrPut("M03") { MemberFloorAdmission() }.activeId = incumbent
+        GroupFloorAdmissionSupport.bindAdmissionFactsAuthority(session, "M02")
+        GroupFloorAdmissionSupport.touchAdmissionFactsEpoch(session, "M02", 2L)
+        val check =
+            GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
+                session,
+                mapOf("M03" to incoming.value),
+                snapshotRosterEpoch = 2L,
+                incomingAuthorityModuleId = "M02",
+            )
+        assertFalse(check.compatible)
+        assertEquals("M03", check.conflict?.conflictModule)
+        assertEquals(AdmissionFactConflictType.REMOTE_INCUMBENT_MISMATCH, check.conflict?.conflictType)
+    }
+
+    @Test
     fun cycleConflict_rejectsEntireSnapshot() {
         val session =
             TalkbackSession(
@@ -295,5 +315,33 @@ class GroupFloorAdmissionSupportTest {
         GroupFloorAdmissionSupport.activateMemberAdmission(session, "M03", id)
         GroupFloorAdmissionSupport.revokeMemberAdmission(session, "M03")
         assertFalse(session.memberFloorAdmissionByModule.containsKey("M03"))
+    }
+
+    @Test
+    fun admissionFactConflictDedup_allowsPeriodicRepeatAndNewSignature() {
+        GroupFloorAdmissionDiag.resetForTests()
+        val session = groupSession()
+        val sig = "M03|REMOTE_INCUMBENT_MISMATCH|a|b|c|3|M02"
+        val t0 = 1_000_000L
+        val first = GroupFloorAdmissionDiag.shouldLogAdmissionFactConflict(session, sig, t0)
+        assertEquals(true to false, first)
+        val suppressed =
+            GroupFloorAdmissionDiag.shouldLogAdmissionFactConflict(session, sig, t0 + 1_000L)
+        assertEquals(false to false, suppressed)
+        val periodic =
+            GroupFloorAdmissionDiag.shouldLogAdmissionFactConflict(session, sig, t0 + 5_000L)
+        assertEquals(true to true, periodic)
+        val changed =
+            GroupFloorAdmissionDiag.shouldLogAdmissionFactConflict(
+                session,
+                sig.replace("M03", "M04"),
+                t0 + 5_001L,
+            )
+        assertEquals(true to false, changed)
+        val newSession =
+            TalkbackSession("sess", SessionType.GROUP, session.local, "CH-01")
+        val fresh =
+            GroupFloorAdmissionDiag.shouldLogAdmissionFactConflict(newSession, sig, t0 + 6_000L)
+        assertEquals(true to false, fresh)
     }
 }

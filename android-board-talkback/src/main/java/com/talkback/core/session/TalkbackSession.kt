@@ -125,6 +125,19 @@ class TalkbackSession(
     /** Membership authority module id bound to [floorAdmissionFactsEpochWatermark]. */
     var floorAdmissionFactsAuthorityModuleId: String? = null
 
+    /** Membership authority that issued the current local admission cycle. */
+    var localAdmissionBoundAuthorityModuleId: String? = null
+
+    /**
+     * True when local admission is ACTIVE but the current authority no longer
+     * confirms that cycle. Recovery may start; the reported id is not activated
+     * by the authority from this flag alone.
+     */
+    var localAdmissionAuthorityUnconfirmed: Boolean = false
+
+    /** Admission IDs retired in this session instance; cleared with the session. */
+    val retiredLocalAdmissionIds: MutableSet<String> = linkedSetOf()
+
     fun touch() {
         lastActiveMs = System.currentTimeMillis()
     }

@@ -33,6 +33,15 @@ data class AdmissionFactsApplyResult(
     val rejectedCycleConflict: Boolean = false,
 )
 
+enum class LocalAdmissionInviteDecision {
+    IGNORED_NO_ID,
+    IGNORED_NOT_AUTHORITY,
+    IGNORED_STALE_CYCLE,
+    BOUND,
+    IDEMPOTENT,
+    MIGRATED,
+}
+
 object GroupFloorAdmissionSupport {
 
     private const val INITIAL_RESYNC_BACKOFF_MS = 500L
@@ -42,11 +51,188 @@ object GroupFloorAdmissionSupport {
         if (session.type != SessionType.GROUP) return
         val record = session.memberFloorAdmissionByModule.getOrPut(localModuleId) { MemberFloorAdmission() }
         if (record.activeId != null) return
+        val previousMemberActive = record.activeId
+        val previousLocal = session.localGroupFloorAdmission.admissionId
+        val previousState = session.localGroupFloorAdmission.state
         val id = FloorAdmissionId.generate()
         record.activeId = id
         record.pendingId = null
         session.localGroupFloorAdmission.state = LocalFloorAdmissionState.ACTIVE
         session.localGroupFloorAdmission.admissionId = id
+        GroupFloorAdmissionDiag.logFactWrite(
+            session,
+            localModuleId,
+            previousMemberActive,
+            id,
+            source = "ENSURE_HOST_SELF_ACTIVE",
+            authorityModuleId = localModuleId,
+        )
+        GroupFloorAdmissionDiag.logLocalAdmissionStateWrite(
+            session,
+            previousState,
+            previousLocal,
+            source = "ENSURE_HOST_SELF_ACTIVE",
+            authorityModuleId = localModuleId,
+        )
+        session.localAdmissionBoundAuthorityModuleId = localModuleId
+        session.localAdmissionAuthorityUnconfirmed = false
+        session.floorAdmissionResyncBackoffMs = 0L
+    }
+
+    fun admissionFingerprint(raw: String?): String =
+        raw?.takeIf { it.isNotBlank() }?.take(8) ?: "NONE"
+
+    fun incumbentLocalAdmissionAuthority(session: TalkbackSession): String? =
+        session.localAdmissionBoundAuthorityModuleId
+            ?: session.floorAdmissionFactsAuthorityModuleId
+
+    /**
+     * Validate the invite against the locally confirmed membership authority, then bind or
+     * migrate the local admission cycle. Callers must pass authority resolved before applying
+     * invite metadata.
+     */
+    fun prepareLocalAdmissionForAuthorityInvite(
+        session: TalkbackSession,
+        inviteAdmissionId: FloorAdmissionId?,
+        inviteFromModuleId: String,
+        confirmedAuthorityModuleId: String?,
+        rejoin: Boolean,
+    ): LocalAdmissionInviteDecision {
+        val id = inviteAdmissionId ?: return LocalAdmissionInviteDecision.IGNORED_NO_ID
+        if (confirmedAuthorityModuleId.isNullOrBlank() ||
+            inviteFromModuleId != confirmedAuthorityModuleId
+        ) {
+            return LocalAdmissionInviteDecision.IGNORED_NOT_AUTHORITY
+        }
+        if (id.value in session.retiredLocalAdmissionIds) {
+            return LocalAdmissionInviteDecision.IGNORED_STALE_CYCLE
+        }
+        val local = session.localGroupFloorAdmission
+        if (local.admissionId == id) {
+            if (local.state == LocalFloorAdmissionState.NONE) {
+                migrateLocalAdmissionCycle(session, id, confirmedAuthorityModuleId)
+                return LocalAdmissionInviteDecision.BOUND
+            }
+            session.localAdmissionBoundAuthorityModuleId = confirmedAuthorityModuleId
+            return LocalAdmissionInviteDecision.IDEMPOTENT
+        }
+        val boundAuthority = incumbentLocalAdmissionAuthority(session)
+        val firstBind = local.state == LocalFloorAdmissionState.NONE || local.admissionId == null
+        val authorityChanged =
+            boundAuthority != null && boundAuthority != confirmedAuthorityModuleId
+        if (firstBind) {
+            migrateLocalAdmissionCycle(session, id, confirmedAuthorityModuleId)
+            return LocalAdmissionInviteDecision.BOUND
+        }
+        if (authorityChanged) {
+            migrateLocalAdmissionCycle(session, id, confirmedAuthorityModuleId)
+            return LocalAdmissionInviteDecision.MIGRATED
+        }
+        if (local.state == LocalFloorAdmissionState.ACTIVE &&
+            session.localAdmissionAuthorityUnconfirmed
+        ) {
+            migrateLocalAdmissionCycle(session, id, confirmedAuthorityModuleId)
+            return LocalAdmissionInviteDecision.MIGRATED
+        }
+        // rejoin marks invite purpose only; it is not evidence of a newer cycle.
+        return LocalAdmissionInviteDecision.IGNORED_STALE_CYCLE
+    }
+
+    fun maybeMigrateLocalAdmissionFromAuthorityFacts(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        authorityModuleId: String,
+        senderModuleId: String,
+    ): Boolean {
+        if (senderModuleId != authorityModuleId) return false
+        val localModuleId = session.local.moduleId.value
+        val factId = FloorAdmissionId.parse(facts[localModuleId]) ?: return false
+        val local = session.localGroupFloorAdmission
+        if (local.admissionId == factId) {
+            if (session.localAdmissionBoundAuthorityModuleId == null) {
+                session.localAdmissionBoundAuthorityModuleId = authorityModuleId
+            }
+            return false
+        }
+        if (factId.value in session.retiredLocalAdmissionIds) return false
+        val boundAuthority = incumbentLocalAdmissionAuthority(session) ?: return false
+        if (boundAuthority == authorityModuleId) return false
+        migrateLocalAdmissionCycle(session, factId, authorityModuleId)
+        return true
+    }
+
+    fun localAdmissionNeedsAuthorityConfirm(session: TalkbackSession): Boolean {
+        val state = session.localGroupFloorAdmission.state
+        return state == LocalFloorAdmissionState.PENDING ||
+            state == LocalFloorAdmissionState.ACCEPT_SENT
+    }
+
+    fun localActiveAdmissionUnconfirmed(session: TalkbackSession): Boolean =
+        session.localGroupFloorAdmission.state == LocalFloorAdmissionState.ACTIVE &&
+            session.localAdmissionAuthorityUnconfirmed
+
+    fun markLocalAdmissionAuthorityConfirmed(session: TalkbackSession) {
+        session.localAdmissionAuthorityUnconfirmed = false
+    }
+
+    fun markLocalAdmissionAuthorityUnconfirmed(session: TalkbackSession) {
+        if (session.localGroupFloorAdmission.state != LocalFloorAdmissionState.ACTIVE) return
+        session.localAdmissionAuthorityUnconfirmed = true
+    }
+
+    fun noteAuthorityAdmissionFactsForLocal(session: TalkbackSession, facts: Map<String, String>) {
+        if (facts.isEmpty()) return
+        if (session.localGroupFloorAdmission.state != LocalFloorAdmissionState.ACTIVE) return
+        val localId = session.localGroupFloorAdmission.admissionId?.value ?: return
+        val factId = facts[session.local.moduleId.value]
+        if (factId == localId) {
+            markLocalAdmissionAuthorityConfirmed(session)
+        } else {
+            markLocalAdmissionAuthorityUnconfirmed(session)
+        }
+    }
+
+    fun reusableAuthorityAdmissionId(
+        session: TalkbackSession,
+        moduleId: String,
+    ): FloorAdmissionId? =
+        pendingAdmissionId(session, moduleId) ?: activeAdmissionId(session, moduleId)
+
+    private fun migrateLocalAdmissionCycle(
+        session: TalkbackSession,
+        newId: FloorAdmissionId,
+        authorityModuleId: String?,
+    ) {
+        val localModuleId = session.local.moduleId.value
+        val previousState = session.localGroupFloorAdmission.state
+        val previousLocalId = session.localGroupFloorAdmission.admissionId
+        session.localGroupFloorAdmission.admissionId?.value?.let { previous ->
+            if (previous != newId.value) {
+                session.retiredLocalAdmissionIds.add(previous)
+            }
+        }
+        session.localGroupFloorAdmission.state = LocalFloorAdmissionState.PENDING
+        session.localGroupFloorAdmission.admissionId = newId
+        if (!authorityModuleId.isNullOrBlank()) {
+            session.localAdmissionBoundAuthorityModuleId = authorityModuleId
+            bindAdmissionFactsAuthority(session, authorityModuleId)
+        }
+        session.localAdmissionAuthorityUnconfirmed = false
+        session.memberFloorAdmissionByModule[localModuleId]?.let { record ->
+            if (record.activeId != newId) record.activeId = null
+            if (record.pendingId != newId) record.pendingId = null
+        }
+        GroupFloorAdmissionDiag.logLocalAdmissionStateWrite(
+            session,
+            previousState,
+            previousLocalId,
+            source = "MIGRATE_LOCAL_ADMISSION_CYCLE",
+            authorityModuleId = authorityModuleId,
+        )
+        session.groupFloorControlObservedAdmissionId = null
+        session.pendingPreemptionNotice = null
+        session.lastConsumedPreemptionNoticeKey = null
+        session.lastFloorAdmissionResyncAttemptMs = 0L
         session.floorAdmissionResyncBackoffMs = 0L
     }
 
@@ -63,6 +249,14 @@ object GroupFloorAdmissionSupport {
         }
         val id = FloorAdmissionId.generate()
         record.pendingId = id
+        GroupFloorAdmissionDiag.logFactWrite(
+            session,
+            moduleId,
+            record.activeId,
+            id,
+            source = "ENSURE_PENDING_ADMISSION",
+            authorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+        )
         return id
     }
 
@@ -113,17 +307,49 @@ object GroupFloorAdmissionSupport {
         val verdict = evaluateGroupAcceptAdmission(session, moduleId, admissionId)
         if (verdict == GroupAcceptAdmissionResult.ACTIVATED) {
             val record = session.memberFloorAdmissionByModule.getValue(moduleId)
+            val previousActive = record.activeId
             record.activeId = admissionId
             record.pendingId = null
+            GroupFloorAdmissionDiag.logFactWrite(
+                session,
+                moduleId,
+                previousActive,
+                admissionId,
+                source = "ACTIVATE_MEMBER_ADMISSION",
+                authorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+            )
         }
         return verdict
     }
 
     fun revokeMemberAdmission(session: TalkbackSession, moduleId: String) {
-        session.memberFloorAdmissionByModule.remove(moduleId)
+        val removed = session.memberFloorAdmissionByModule.remove(moduleId)
+        if (removed != null) {
+            GroupFloorAdmissionDiag.logFactWrite(
+                session,
+                moduleId,
+                removed.activeId ?: removed.pendingId,
+                null,
+                source = "REVOKE_MEMBER_ADMISSION",
+                authorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+            )
+        }
         if (moduleId == session.local.moduleId.value) {
+            val previousState = session.localGroupFloorAdmission.state
+            val previousLocalId = session.localGroupFloorAdmission.admissionId
+            session.localGroupFloorAdmission.admissionId?.value?.let {
+                session.retiredLocalAdmissionIds.add(it)
+            }
             session.localGroupFloorAdmission.state = LocalFloorAdmissionState.NONE
             session.localGroupFloorAdmission.admissionId = null
+            GroupFloorAdmissionDiag.logLocalAdmissionStateWrite(
+                session,
+                previousState,
+                previousLocalId,
+                source = "REVOKE_MEMBER_ADMISSION",
+                authorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+            )
+            session.localAdmissionBoundAuthorityModuleId = null
             session.groupFloorControlObservedAdmissionId = null
             session.pendingPreemptionNotice = null
             session.lastConsumedPreemptionNoticeKey = null
@@ -137,12 +363,12 @@ object GroupFloorAdmissionSupport {
         if (local.state == LocalFloorAdmissionState.ACTIVE && local.admissionId == id) {
             return
         }
-        local.state = LocalFloorAdmissionState.PENDING
-        local.admissionId = id
-        session.groupFloorControlObservedAdmissionId = null
-        session.pendingPreemptionNotice = null
-        session.lastConsumedPreemptionNoticeKey = null
-        session.floorAdmissionResyncBackoffMs = INITIAL_RESYNC_BACKOFF_MS
+        migrateLocalAdmissionCycle(
+            session,
+            id,
+            session.localAdmissionBoundAuthorityModuleId
+                ?: session.floorAdmissionFactsAuthorityModuleId,
+        )
     }
 
     fun onAcceptSent(session: TalkbackSession) {
@@ -192,19 +418,48 @@ object GroupFloorAdmissionSupport {
             LocalFloorAdmissionState.ACTIVE ->
                 return local.admissionId == admissionId
         }
+        val previousState = local.state
+        val previousLocalId = local.admissionId
         local.admissionId = admissionId
         local.state = LocalFloorAdmissionState.ACTIVE
         val record = session.memberFloorAdmissionByModule.getOrPut(localModuleId) { MemberFloorAdmission() }
+        val previousActive = record.activeId
         record.activeId = admissionId
         record.pendingId = null
+        GroupFloorAdmissionDiag.logLocalAdmissionStateWrite(
+            session,
+            previousState,
+            previousLocalId,
+            source = "CONFIRM_LOCAL_FROM_AUTHORITY_SNAPSHOT",
+            authorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+        )
+        GroupFloorAdmissionDiag.logFactWrite(
+            session,
+            localModuleId,
+            previousActive,
+            admissionId,
+            source = "CONFIRM_LOCAL_FROM_AUTHORITY_SNAPSHOT",
+            authorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+        )
+        session.localAdmissionAuthorityUnconfirmed = false
         session.floorAdmissionResyncBackoffMs = 0L
         return true
     }
 
     fun bindAdmissionFactsAuthority(session: TalkbackSession, authorityModuleId: String) {
-        if (session.floorAdmissionFactsAuthorityModuleId != authorityModuleId) {
+        val previous = session.floorAdmissionFactsAuthorityModuleId
+        if (previous != authorityModuleId) {
             session.floorAdmissionFactsAuthorityModuleId = authorityModuleId
             session.floorAdmissionFactsEpochWatermark = 0L
+            GroupFloorAdmissionDiag.logAuthorityTransition(
+                session,
+                transition = "FACTS_AUTHORITY_BIND",
+                previousFloorAuthority = session.floorAuthorityModuleId?.value,
+                nextFloorAuthority = session.floorAuthorityModuleId?.value,
+                previousFactsAuthority = previous,
+                nextFactsAuthority = authorityModuleId,
+                reason = "bindAdmissionFactsAuthority",
+            )
         }
     }
 
@@ -243,14 +498,10 @@ object GroupFloorAdmissionSupport {
         payload.membershipSessionType?.let { wire ->
             if (!wire.equals(session.type.name, ignoreCase = true)) return false
         }
-        val localModuleId = session.local.moduleId.value
-        val isFloorAuthority = session.floorAuthorityModuleId?.value == localModuleId
-        if (!isFloorAuthority) {
-            val active = localActiveAdmissionId(session) ?: return false
-            val wireTarget = digest.targetAdmissionId
-            if (wireTarget.isNullOrBlank() || wireTarget != active.value) {
-                return false
-            }
+        val active = localActiveAdmissionId(session) ?: return false
+        val wireTarget = digest.targetAdmissionId
+        if (wireTarget.isNullOrBlank() || wireTarget != active.value) {
+            return false
         }
         return true
     }
@@ -268,23 +519,82 @@ object GroupFloorAdmissionSupport {
         session: TalkbackSession,
         facts: Map<String, String>,
         snapshotRosterEpoch: Long,
-    ): Boolean {
-        if (facts.isEmpty()) return true
+        incomingAuthorityModuleId: String? = null,
+    ): Boolean =
+        checkAdmissionFactsCompatibleWithCurrentCycle(
+            session,
+            facts,
+            snapshotRosterEpoch,
+            incomingAuthorityModuleId,
+        ).compatible
+
+    fun checkAdmissionFactsCompatibleWithCurrentCycle(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        snapshotRosterEpoch: Long,
+        incomingAuthorityModuleId: String? = null,
+    ): AdmissionFactsCycleCheck {
+        if (facts.isEmpty()) return AdmissionFactsCycleCheck(compatible = true)
         val localModuleId = session.local.moduleId.value
         val watermark = session.floorAdmissionFactsEpochWatermark
-        val forwardEpoch = snapshotRosterEpoch > watermark
+        val authorityChanged =
+            incomingAuthorityModuleId != null &&
+                session.floorAdmissionFactsAuthorityModuleId != null &&
+                session.floorAdmissionFactsAuthorityModuleId != incomingAuthorityModuleId
+        val forwardEpoch = snapshotRosterEpoch > watermark || authorityChanged
+        val localFactRaw = facts[localModuleId]
+        val selfFactInSnapshotFp = admissionFingerprint(localFactRaw)
+        var selfFactMatches: Boolean? = null
+        var knownLocalForDiag: FloorAdmissionId? = null
         facts[localModuleId]?.let { raw ->
-            val factId = FloorAdmissionId.parse(raw) ?: return false
+            val factId = FloorAdmissionId.parse(raw)
+                ?: return AdmissionFactsCycleCheck(
+                    compatible = false,
+                    conflict = AdmissionFactsCycleConflict(
+                        conflictModule = localModuleId,
+                        conflictType = AdmissionFactConflictType.INVALID_LOCAL_FACT,
+                        incumbentFp = admissionFingerprint(
+                            session.localGroupFloorAdmission.admissionId?.value,
+                        ),
+                        pendingFp = admissionFingerprint(
+                            session.memberFloorAdmissionByModule[localModuleId]?.pendingId?.value,
+                        ),
+                        incomingFp = admissionFingerprint(raw),
+                    ),
+                    authorityChanged = authorityChanged,
+                    forwardEpoch = forwardEpoch,
+                    selfFactMatches = false,
+                    selfFactInSnapshotFp = selfFactInSnapshotFp,
+                )
             val localAdmission = session.localGroupFloorAdmission
             val knownLocal =
                 localActiveAdmissionId(session)
                     ?: activeAdmissionId(session, localModuleId)
                     ?: localAdmissionCandidateId(session)
+            knownLocalForDiag = knownLocal
+            selfFactMatches = knownLocal == null || factId == knownLocal
             if (knownLocal != null &&
                 localAdmission.state != LocalFloorAdmissionState.NONE &&
-                factId != knownLocal
+                factId != knownLocal &&
+                !authorityChanged
             ) {
-                return false
+                return AdmissionFactsCycleCheck(
+                    compatible = false,
+                    conflict = AdmissionFactsCycleConflict(
+                        conflictModule = localModuleId,
+                        conflictType = AdmissionFactConflictType.LOCAL_ID_MISMATCH,
+                        incumbentFp = admissionFingerprint(knownLocal.value),
+                        pendingFp = admissionFingerprint(
+                            session.memberFloorAdmissionByModule[localModuleId]?.pendingId?.value,
+                        ),
+                        incomingFp = admissionFingerprint(factId.value),
+                    ),
+                    authorityChanged = authorityChanged,
+                    forwardEpoch = forwardEpoch,
+                    selfFactMatches = false,
+                    selfFactInSnapshotFp = selfFactInSnapshotFp,
+                    knownLocalId = knownLocal,
+                )
             }
         }
         facts.forEach { (moduleId, raw) ->
@@ -296,17 +606,52 @@ object GroupFloorAdmissionSupport {
                 if (record?.pendingId == factId || forwardEpoch) {
                     return@forEach
                 }
-                return false
+                return AdmissionFactsCycleCheck(
+                    compatible = false,
+                    conflict = AdmissionFactsCycleConflict(
+                        conflictModule = moduleId,
+                        conflictType = AdmissionFactConflictType.REMOTE_INCUMBENT_MISMATCH,
+                        incumbentFp = admissionFingerprint(incumbent.value),
+                        pendingFp = admissionFingerprint(record?.pendingId?.value),
+                        incomingFp = admissionFingerprint(factId.value),
+                    ),
+                    authorityChanged = authorityChanged,
+                    forwardEpoch = forwardEpoch,
+                    selfFactMatches = selfFactMatches,
+                    selfFactInSnapshotFp = selfFactInSnapshotFp,
+                    knownLocalId = knownLocalForDiag,
+                )
             }
             if (record == null &&
                 watermark > 0L &&
                 session.groupMembers.any { it.moduleId.value == moduleId } &&
                 snapshotRosterEpoch < watermark
             ) {
-                return false
+                return AdmissionFactsCycleCheck(
+                    compatible = false,
+                    conflict = AdmissionFactsCycleConflict(
+                        conflictModule = moduleId,
+                        conflictType = AdmissionFactConflictType.STALE_UNKNOWN_MEMBER,
+                        incumbentFp = "NONE",
+                        pendingFp = "NONE",
+                        incomingFp = admissionFingerprint(factId.value),
+                    ),
+                    authorityChanged = authorityChanged,
+                    forwardEpoch = forwardEpoch,
+                    selfFactMatches = selfFactMatches,
+                    selfFactInSnapshotFp = selfFactInSnapshotFp,
+                    knownLocalId = knownLocalForDiag,
+                )
             }
         }
-        return true
+        return AdmissionFactsCycleCheck(
+            compatible = true,
+            authorityChanged = authorityChanged,
+            forwardEpoch = forwardEpoch,
+            selfFactMatches = selfFactMatches,
+            selfFactInSnapshotFp = selfFactInSnapshotFp,
+            knownLocalId = knownLocalForDiag,
+        )
     }
 
     private fun recordAdmissionFactsEpoch(session: TalkbackSession, snapshotRosterEpoch: Long) {
@@ -333,9 +678,32 @@ object GroupFloorAdmissionSupport {
         if (session.type == SessionType.GROUP && snapshotRosterEpoch < session.rosterEpoch) {
             return AdmissionFactsApplyResult(applied = false, rejectedStaleEpoch = true)
         }
-        if (!admissionFactsCompatibleWithCurrentCycle(session, facts, snapshotRosterEpoch)) {
+        val cycleCheck =
+            checkAdmissionFactsCompatibleWithCurrentCycle(
+                session,
+                facts,
+                snapshotRosterEpoch,
+                incomingAuthorityModuleId = authorityModuleId,
+            )
+        if (!cycleCheck.compatible) {
+            GroupFloorAdmissionDiag.logFactConflict(
+                session,
+                fromModuleId = senderModuleId,
+                membershipAuthorityModuleId = authorityModuleId,
+                floorAuthorityModuleId = session.floorAuthorityModuleId?.value,
+                factsAuthorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+                snapshotRosterEpoch = snapshotRosterEpoch,
+                check = cycleCheck,
+            )
+            noteAuthorityAdmissionFactsForLocal(session, facts)
             return AdmissionFactsApplyResult(applied = false, rejectedCycleConflict = true)
         }
+        maybeMigrateLocalAdmissionFromAuthorityFacts(
+            session,
+            facts,
+            authorityModuleId,
+            senderModuleId,
+        )
         bindAdmissionFactsAuthority(session, authorityModuleId)
         var applied = false
         val localModuleId = session.local.moduleId.value
@@ -350,9 +718,18 @@ object GroupFloorAdmissionSupport {
             }
             val record = session.memberFloorAdmissionByModule.getOrPut(moduleId) { MemberFloorAdmission() }
             if (record.activeId != id) {
+                val previousActive = record.activeId
                 record.activeId = id
                 record.pendingId = null
                 applied = true
+                GroupFloorAdmissionDiag.logFactWrite(
+                    session,
+                    moduleId,
+                    previousActive,
+                    id,
+                    source = "MEMBERSHIP_SNAPSHOT",
+                    authorityModuleId = authorityModuleId,
+                )
             }
         }
         if (pruneToFactKeys && facts.isNotEmpty() && snapshotRosterEpoch > watermarkBefore) {
@@ -360,7 +737,17 @@ object GroupFloorAdmissionSupport {
             session.memberFloorAdmissionByModule.keys.toList().forEach { moduleId ->
                 if (moduleId == localModuleId) return@forEach
                 if (moduleId !in factKeys) {
-                    session.memberFloorAdmissionByModule.remove(moduleId)
+                    val removed = session.memberFloorAdmissionByModule.remove(moduleId)
+                    if (removed != null) {
+                        GroupFloorAdmissionDiag.logFactWrite(
+                            session,
+                            moduleId,
+                            removed.activeId ?: removed.pendingId,
+                            null,
+                            source = "MEMBERSHIP_SNAPSHOT_PRUNE",
+                            authorityModuleId = authorityModuleId,
+                        )
+                    }
                     applied = true
                 }
             }
@@ -368,6 +755,7 @@ object GroupFloorAdmissionSupport {
         if (applied) {
             recordAdmissionFactsEpoch(session, snapshotRosterEpoch)
         }
+        noteAuthorityAdmissionFactsForLocal(session, facts)
         return AdmissionFactsApplyResult(applied = applied)
     }
 
@@ -375,8 +763,15 @@ object GroupFloorAdmissionSupport {
         session: TalkbackSession,
         facts: Map<String, String>,
         snapshotRosterEpoch: Long,
+        incomingAuthorityModuleId: String? = null,
     ): Boolean {
-        if (!admissionFactsCompatibleWithCurrentCycle(session, facts, snapshotRosterEpoch)) {
+        if (!admissionFactsCompatibleWithCurrentCycle(
+                session,
+                facts,
+                snapshotRosterEpoch,
+                incomingAuthorityModuleId,
+            )
+        ) {
             return false
         }
         if (!admissionFactsEpochFloor(session, snapshotRosterEpoch)) {
@@ -405,7 +800,9 @@ object GroupFloorAdmissionSupport {
     }
 
     fun shouldAttemptResync(session: TalkbackSession, nowMs: Long): Boolean {
-        if (session.localGroupFloorAdmission.state != LocalFloorAdmissionState.ACCEPT_SENT) {
+        if (!localAdmissionNeedsAuthorityConfirm(session) &&
+            !localActiveAdmissionUnconfirmed(session)
+        ) {
             return false
         }
         return nowMs - session.lastFloorAdmissionResyncAttemptMs >= session.floorAdmissionResyncBackoffMs
