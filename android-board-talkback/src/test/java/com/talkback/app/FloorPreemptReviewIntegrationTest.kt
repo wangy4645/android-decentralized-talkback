@@ -145,7 +145,7 @@ class FloorPreemptReviewIntegrationTest {
    assertFalse(ns[2].runtime.consumeFloorPreempted(sid))
  }
  @Test fun rollback(){
-   val fo=FloorOwner(FloorState(EndpointPriority.DISPATCH))
+   val fo=FloorOwner(FloorState())
    val a=EndpointAddress(ModuleId("M01"),EndpointId("E01"))
    val b=EndpointAddress(ModuleId("M02"),EndpointId("E01"))
    fun arbitrate(who:EndpointAddress,pri:EndpointPriority)=fo.arbitrateRequest("g",who,who,1,0,pri,pri,123L,FloorArbitrator(),who==b,who.key)

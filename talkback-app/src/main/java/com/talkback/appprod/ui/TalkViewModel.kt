@@ -492,7 +492,7 @@ class TalkViewModel(
             PttEmitTracer.recordBlocked(initialSessionId, local, "UI", "NO_TEAMMATES")
             return PttDownResult.NoTeammates
         }
-        floorBusySpeaker(before, localKey)?.let { busy ->
+        floorBusySpeaker(before, localKey, config.localPriority)?.let { busy ->
             PttEmitTracer.recordBlocked(before.sessionId, local, "UI", "FLOOR_BUSY", "speaker=$busy")
             return PttDownResult.FloorBusy(busy)
         }
@@ -506,7 +506,7 @@ class TalkViewModel(
         }
         when (after.localPttState) {
             PttState.IDLE -> {
-                floorBusySpeaker(after, localKey)?.let { busy ->
+                floorBusySpeaker(after, localKey, config.localPriority)?.let { busy ->
                     PttEmitTracer.recordBlocked(sessionId, local, "UI", "FLOOR_BUSY_AFTER_PRESS", "speaker=$busy")
                     return PttDownResult.FloorBusy(busy)
                 }
@@ -1672,11 +1672,16 @@ class TalkViewModel(
 
     private fun floorBusySpeaker(
         session: com.talkback.app.TalkbackSessionSnapshot,
-        localKey: String
+        localKey: String,
+        localPriority: com.talkback.core.model.EndpointPriority,
     ): String? {
         val ownerKey = session.protocolFloorOwnerKey ?: return null
         if (ownerKey == localKey) return null
         if (session.localPttState == PttState.TALK) return null
+        val holder = session.protocolFloorOwnerPriority ?: com.talkback.core.model.EndpointPriority.NORMAL
+        if (com.talkback.core.ptt.FloorPriorityPolicy.canPreempt(localPriority, holder)) {
+            return null
+        }
         return moduleLabel(ownerKey)
     }
 

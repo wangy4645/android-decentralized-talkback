@@ -61,23 +61,35 @@ class FloorPriorityPolicyTest {
     }
 
     @Test
-    fun canPreempt_onlyEmergencyOverLowerHolder() {
+    fun canPreempt_dispatchOverNormalOnly() {
+        assertTrue(
+            FloorPriorityPolicy.canPreempt(
+                EndpointPriority.DISPATCH,
+                EndpointPriority.NORMAL,
+            )
+        )
         assertTrue(
             FloorPriorityPolicy.canPreempt(
                 EndpointPriority.EMERGENCY,
-                EndpointPriority.NORMAL
+                EndpointPriority.NORMAL,
+            )
+        )
+        assertFalse(
+            FloorPriorityPolicy.canPreempt(
+                EndpointPriority.NORMAL,
+                EndpointPriority.NORMAL,
             )
         )
         assertFalse(
             FloorPriorityPolicy.canPreempt(
                 EndpointPriority.DISPATCH,
-                EndpointPriority.NORMAL
+                EndpointPriority.DISPATCH,
             )
         )
         assertFalse(
             FloorPriorityPolicy.canPreempt(
-                EndpointPriority.EMERGENCY,
-                EndpointPriority.EMERGENCY
+                EndpointPriority.NORMAL,
+                EndpointPriority.DISPATCH,
             )
         )
     }

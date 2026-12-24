@@ -6474,12 +6474,22 @@ class TalkbackCoordinator(
                 "ptt=${session.ptt.state}"
         )
         if (currentOwner != null && !isLocalIdentity(session, currentOwner)) {
-            log(
-                "PTT_GATE ${sessionTag(session)} silent-return-owner " +
-                    "owner=${currentOwner.key} version=${session.floor.version()} " +
-                    "epoch=${session.floor.epoch()}"
-            )
-            return
+            val isFloorAuthority =
+                session.floorAuthorityModuleId?.value == session.local.moduleId.value
+            if (!isFloorAuthority) {
+                val localIdentity = groupLocalIdentity(session)
+                val registered = stateSync.registeredPriority(localIdentity)
+                val effectiveChallenger = FloorPriorityPolicy.effectivePriority(registered, priority)
+                if (!FloorPriorityPolicy.canPreempt(effectiveChallenger, session.floor.ownerPriority())) {
+                    log(
+                        "PTT_GATE ${sessionTag(session)} silent-return-owner " +
+                            "owner=${currentOwner.key} version=${session.floor.version()} " +
+                            "epoch=${session.floor.epoch()} challenger=$effectiveChallenger " +
+                            "holder=${session.floor.ownerPriority()}"
+                    )
+                    return
+                }
+            }
         }
         if (session.type == SessionType.GROUP) {
             val identity = evaluateGroupIdentityStability(session)
@@ -7394,6 +7404,8 @@ class TalkbackCoordinator(
         type = session.type,
         channelId = session.channelId,
         protocolFloorOwnerKey = session.floor.owner()?.key,
+        protocolFloorOwnerPriority =
+            session.floor.owner()?.let { session.floor.ownerPriority() },
         localPttState = session.ptt.state,
         memberKeys = conferenceSnap?.roster?.map { it.key } ?: session.groupMembers.map { it.key }.ifEmpty {
             listOfNotNull(session.local.key, session.remote?.key)
@@ -16223,12 +16235,16 @@ class TalkbackCoordinator(
                     outcome.previousOwner != canonicalRequester
                 ) {
                     outcome.preemptedGrant?.let { preemptedDecision ->
-                        replyFloorToSession(
-                            session,
-                            SignalType.FLOOR_PREEMPTED,
-                            floorPreemptedPayload(preemptedDecision, traceId),
-                            outcome.previousOwner,
-                        )
+                        if (isLocalIdentity(session, outcome.previousOwner)) {
+                            publishLocalPreemptionNotice(session, preemptedDecision)
+                        } else {
+                            replyFloorToSession(
+                                session,
+                                SignalType.FLOOR_PREEMPTED,
+                                floorPreemptedPayload(preemptedDecision, traceId),
+                                outcome.previousOwner,
+                            )
+                        }
                     }
                 }
             }
@@ -20956,6 +20972,30 @@ class TalkbackCoordinator(
         if (!session.localAcquireTimedOut) return@runOnCoordinatorSync false
         session.localAcquireTimedOut = false
         true
+    }
+
+    private fun publishLocalPreemptionNotice(
+        session: TalkbackSession,
+        preempted: FloorRequestDecision,
+    ) {
+        val admissionId = preempted.admissionId?.takeIf { it.isNotBlank() } ?: return
+        val notice =
+            FloorPreemptionNotice(
+                requesterKey = preempted.requesterKey,
+                admissionId = admissionId,
+                requestVersion = preempted.requestVersion,
+            )
+        val noticeKey = notice.noticeKey()
+        if (session.lastConsumedPreemptionNoticeKey == noticeKey) {
+            log(
+                "FLOOR_PREEMPTED_IGNORED ${sessionTag(session)} sid=${session.id} " +
+                    "target=${preempted.requesterKey} reason=DUPLICATE_NOTICE"
+            )
+            return
+        }
+        session.pendingPreemptionNotice = notice
+        session.localFloorPreempted = true
+        session.lastConsumedPreemptionNoticeKey = noticeKey
     }
 
     private fun onLocalFloorLost(session: TalkbackSession, preempted: Boolean) {

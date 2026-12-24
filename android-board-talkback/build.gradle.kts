@@ -409,6 +409,7 @@ android {
                     "com/talkback/core/ptt/FloorOwnerArbitrationTest.kt",
                     "com/talkback/core/ptt/FloorOwnerGrantCommitTest.kt",
                     "com/talkback/core/ptt/FloorStateTest.kt",
+                    "com/talkback/core/ptt/FloorPriorityPolicyTest.kt",
                     "com/talkback/core/model/FloorPayloadTest.kt",
                     "com/talkback/app/FloorLateGrantAuthorityIntegrationTest.kt",
                     "com/talkback/app/FloorLateGrantDiscardIntegrationTest.kt",

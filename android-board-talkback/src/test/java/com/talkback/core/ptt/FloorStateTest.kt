@@ -31,7 +31,16 @@ class FloorStateTest {
     }
 
     @Test
-    fun emergencyPreemptsNormalHolder() {
+    fun dispatchPreemptsNormalHolder() {
+        val floor = FloorState()
+        floor.tryGrant(m01e01, 1, 0, EndpointPriority.NORMAL, 100, arbitrator)
+        val result = floor.tryGrant(m02e01, 2, 0, EndpointPriority.DISPATCH, 200, arbitrator)
+        assertEquals(FloorGrantResult.PREEMPTED, result)
+        assertEquals(m02e01, floor.owner())
+    }
+
+    @Test
+    fun legacyEmergencyClaimPreemptsNormalHolder() {
         val floor = FloorState()
         floor.tryGrant(m01e01, 1, 0, EndpointPriority.NORMAL, 100, arbitrator)
         val result = floor.tryGrant(m02e01, 2, 0, EndpointPriority.EMERGENCY, 200, arbitrator)
@@ -40,9 +49,9 @@ class FloorStateTest {
     }
 
     @Test
-    fun dispatchDoesNotPreemptNormalHolder() {
+    fun dispatchCannotPreemptDispatchHolder() {
         val floor = FloorState()
-        floor.tryGrant(m01e01, 1, 0, EndpointPriority.NORMAL, 100, arbitrator)
+        floor.tryGrant(m01e01, 1, 0, EndpointPriority.DISPATCH, 100, arbitrator)
         val result = floor.tryGrant(m02e01, 2, 0, EndpointPriority.DISPATCH, 200, arbitrator)
         assertEquals(FloorGrantResult.DENIED, result)
         assertEquals(m01e01, floor.owner())

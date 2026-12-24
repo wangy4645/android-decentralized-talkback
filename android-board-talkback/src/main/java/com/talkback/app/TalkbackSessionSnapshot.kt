@@ -1,5 +1,6 @@
 package com.talkback.app
 
+import com.talkback.core.model.EndpointPriority
 import com.talkback.core.ptt.PttState
 import com.talkback.core.session.ConferenceHealth
 import com.talkback.core.session.ConferenceHealthUiProjection
@@ -16,6 +17,7 @@ data class TalkbackSessionSnapshot(
     val type: SessionType,
     val channelId: String?,
     val protocolFloorOwnerKey: String?,
+    val protocolFloorOwnerPriority: EndpointPriority? = null,
     val localPttState: PttState,
     val memberKeys: List<String>,
     /** Channel config members frozen at session create (ADR-0002); distinct from active session roster. */

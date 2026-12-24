@@ -2,6 +2,7 @@ package com.talkback.core.ptt
 
 import com.talkback.core.model.EndpointAddress
 import com.talkback.core.model.EndpointPriority
+import com.talkback.core.model.normalized
 
 data class FloorSnapshot(
     val owner: EndpointAddress?,
@@ -34,9 +35,7 @@ enum class GrantApplyResult {
 /**
  * Explicit floor ownership with versioned CAS (no wall-clock arbitration).
  */
-class FloorState(
-    private val preemptThreshold: EndpointPriority = EndpointPriority.EMERGENCY
-) {
+class FloorState {
     private var owner: EndpointAddress? = null
     private var ownerPriority: EndpointPriority = EndpointPriority.NORMAL
     private var epoch: Long = 0
@@ -80,7 +79,7 @@ class FloorState(
         if (requestEpoch < epoch) return FloorGrantResult.STALE_VERSION
         val currentOwner = owner
         if (currentOwner != null && currentOwner != requester) {
-            if (FloorPriorityPolicy.canPreempt(priority, ownerPriority, preemptThreshold)) {
+            if (FloorPriorityPolicy.canPreempt(priority.normalized(), ownerPriority.normalized())) {
                 owner = requester
                 ownerPriority = priority
                 version += 1

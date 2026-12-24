@@ -1,6 +1,7 @@
 package com.talkback.core.ptt
 
 import com.talkback.core.model.EndpointPriority
+import com.talkback.core.model.normalized
 
 object FloorPriorityPolicy {
     fun effectivePriority(
@@ -8,9 +9,7 @@ object FloorPriorityPolicy {
         claimed: EndpointPriority
     ): EndpointPriority = registered ?: claimed
 
-    fun canPreempt(
-        challenger: EndpointPriority,
-        holder: EndpointPriority,
-        preemptThreshold: EndpointPriority = EndpointPriority.EMERGENCY
-    ): Boolean = challenger.weight > holder.weight && challenger.weight >= preemptThreshold.weight
+    fun canPreempt(challenger: EndpointPriority, holder: EndpointPriority): Boolean =
+        challenger.normalized() == EndpointPriority.DISPATCH &&
+            holder.normalized() == EndpointPriority.NORMAL
 }
