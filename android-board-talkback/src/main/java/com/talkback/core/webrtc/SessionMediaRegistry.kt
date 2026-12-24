@@ -32,8 +32,8 @@ class SessionMediaRegistry(
 
     init {
         lateinit var manager: MediaSessionManager
-        val factory = ModuleMediaEngineFactory(appContext, useStub) { moduleId, state ->
-            manager.onIceStateChanged(moduleId, state)
+        val factory = ModuleMediaEngineFactory(appContext, useStub) { moduleId, state, source ->
+            manager.onEngineIceStateChanged(moduleId, state, source)
         }
         manager = MediaSessionManager(
             factory = factory,
@@ -72,9 +72,13 @@ class SessionMediaRegistry(
         remoteModuleId: String,
         sessionId: String?,
         onReady: (WebRtcAudioEngine) -> Unit,
-        onFailed: (() -> Unit)? = null
+        onFailed: (() -> Unit)? = null,
+        stillNeeded: (() -> Boolean)? = null,
     ) {
-        sessionManager.requestEngine(remoteModuleId, MediaBearerScope.GROUP, sessionId, onReady, onFailed)
+        sessionManager.requestEngine(
+            remoteModuleId, MediaBearerScope.GROUP, sessionId, onReady, onFailed,
+            groupStillNeeded = stillNeeded,
+        )
     }
 
     fun getGroup(remoteModuleId: String): WebRtcAudioEngine? =

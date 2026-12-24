@@ -408,6 +408,7 @@ android {
                     "com/talkback/app/FloorLiveReviewIntegrationTest.kt",
                     "com/talkback/app/FloorStaleHelloIntegrationTest.kt",
                     "com/talkback/app/FloorRuntimeRestartIntegrationTest.kt",
+                    "com/talkback/app/GroupEngineReleaseIntegrationTest.kt",
                     "com/talkback/app/FloorRequestVersionRuntimeContinuityIntegrationTest.kt",
                     "com/talkback/app/FloorRequestVersionPersistencePressIntegrationTest.kt",
                     "com/talkback/app/FloorPcUnavailableIntegrationTest.kt",

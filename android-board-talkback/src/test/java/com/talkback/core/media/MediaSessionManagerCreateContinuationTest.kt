@@ -287,67 +287,67 @@ class MediaSessionManagerCreateContinuationTest {
 
     @Test
     fun conferencePendingDrain_coalescesStackedRejoinProvisionCallbacks() {
-        val releaseHold = CountDownLatch(1)
-        val releaseStarted = CountDownLatch(1)
         val manager = newManager()
         val sessionId = "sess-rejoin-coalesce"
-        manager.installAsyncMeshMediaRelease(
-            MeshMediaAsyncRelease { _, _, origin, releaseAction, onReleased ->
-                if (origin == "mediaSessionProvision") {
-                    releaseStarted.countDown()
-                    Thread {
-                        releaseHold.await(5, TimeUnit.SECONDS)
-                        releaseAction()
-                        coordinator.execute { onReleased(true) }
-                    }.apply { isDaemon = true }.start()
-                } else {
-                    Thread {
-                        releaseAction()
-                        coordinator.execute { onReleased(true) }
-                    }.apply { isDaemon = true }.start()
-                }
-            }
-        )
+        // Finish setup before holding the release of the first rejoin provision.
         val provisioned = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val resumeProvision = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
         coordinator.execute {
-            manager.requestEngine(
-                moduleId = "M02",
-                scope = MediaBearerScope.CONFERENCE,
-                sessionId = sessionId,
-                onReady = { provisioned.countDown() },
-            )
+            manager.requestEngine("M02", MediaBearerScope.CONFERENCE, sessionId, onReady = {
+                provisioned.countDown()
+            })
         }
         assertTrue(provisioned.await(2, TimeUnit.SECONDS))
         coordinator.execute {
+            manager.installAsyncMeshMediaRelease(
+                MeshMediaAsyncRelease { _, _, origin, releaseAction, onReleased ->
+                    val complete = {
+                        releaseAction()
+                        onReleased(true)
+                    }
+                    if (origin == "mediaSessionProvision") {
+                        resumeProvision.add(complete)
+                    } else {
+                        coordinator.execute {
+                            complete()
+                            closed.countDown()
+                        }
+                    }
+                }
+            )
             manager.admitConferenceRelease("M02", sessionId, "releasePeerMediaOnly")
         }
-        assertTrue(releaseStarted.await(2, TimeUnit.SECONDS))
+        assertTrue(closed.await(2, TimeUnit.SECONDS))
 
         val readyCount = AtomicInteger(0)
         val failedCount = AtomicInteger(0)
         val queued = CountDownLatch(1)
+        val callbacks = CountDownLatch(3)
         coordinator.execute {
             repeat(3) {
                 manager.requestEngine(
                     moduleId = "M02",
                     scope = MediaBearerScope.CONFERENCE,
                     sessionId = sessionId,
-                    onReady = { readyCount.incrementAndGet() },
-                    onFailed = { failedCount.incrementAndGet() },
+                    onReady = {
+                        readyCount.incrementAndGet()
+                        callbacks.countDown()
+                    },
+                    onFailed = {
+                        failedCount.incrementAndGet()
+                        callbacks.countDown()
+                    },
                 )
             }
             queued.countDown()
         }
         assertTrue(queued.await(2, TimeUnit.SECONDS))
         assertTrue(manager.releaseInFlightModules().contains("M02"))
-
-        val drained = CountDownLatch(1)
-        coordinator.execute {
-            releaseHold.countDown()
-            drained.countDown()
-        }
-        assertTrue(drained.await(2, TimeUnit.SECONDS))
-        Thread.sleep(300)
+        val complete = requireNotNull(resumeProvision.poll(2, TimeUnit.SECONDS))
+        assertTrue(resumeProvision.isEmpty())
+        coordinator.execute { complete() }
+        assertTrue(callbacks.await(2, TimeUnit.SECONDS))
         assertEquals(1, readyCount.get())
         assertEquals(2, failedCount.get())
     }

@@ -57,6 +57,7 @@ class MediaSessionManager(
         val onReady: (WebRtcAudioEngine) -> Unit,
         val onFailed: (() -> Unit)? = null,
         val acceptTicket: Long? = null,
+        val groupStillNeeded: (() -> Boolean)? = null,
         val terminal: java.util.concurrent.atomic.AtomicBoolean =
             java.util.concurrent.atomic.AtomicBoolean(false),
     )
@@ -134,6 +135,7 @@ class MediaSessionManager(
         onFailed: (() -> Unit)? = null,
         intent: EngineRequestIntent = EngineRequestIntent.DEFAULT,
         acceptTicket: Long? = null,
+        groupStillNeeded: (() -> Boolean)? = null,
     ) {
         val existing = entries[moduleId]
         if (scope == MediaBearerScope.VIDEO) {
@@ -155,7 +157,7 @@ class MediaSessionManager(
             val conferenceEntry = existing.scope == MediaBearerScope.CONFERENCE
             if (!engineOwnershipGate.mayGroupMutateEngine(moduleId, conferenceEntry)) {
                 queuePendingEngineRequest(
-                    moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed, acceptTicket
+                    moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed, acceptTicket, groupStillNeeded
                 )
                 logOwnershipDeferred(moduleId, "mediaSessionReuse")
                 engineOwnershipGate.deferGroupAction(moduleId) {
@@ -167,7 +169,7 @@ class MediaSessionManager(
             entries.remove(moduleId)
             if (asyncRelease != null) {
                 queuePendingEngineRequest(
-                    moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed, acceptTicket
+                    moduleId, scope, sessionId, intent, onReady, "mediaSessionReuse", onFailed, acceptTicket, groupStillNeeded
                 )
                 startGroupReuseRelease(moduleId, sessionId, scope, onReady)
                 return
@@ -182,7 +184,7 @@ class MediaSessionManager(
         }
         if (releaseInFlight.contains(moduleId)) {
             queuePendingEngineRequest(
-                moduleId, scope, sessionId, intent, onReady, "releaseInFlight", onFailed, acceptTicket
+                moduleId, scope, sessionId, intent, onReady, "releaseInFlight", onFailed, acceptTicket, groupStillNeeded
             )
             return
         }
@@ -190,7 +192,7 @@ class MediaSessionManager(
             !engineOwnershipGate.mayGroupMutateEngine(moduleId, hasActiveConferenceEntry = false)
         ) {
             queuePendingEngineRequest(
-                moduleId, scope, sessionId, intent, onReady, "ownershipBarrier", onFailed, acceptTicket
+                moduleId, scope, sessionId, intent, onReady, "ownershipBarrier", onFailed, acceptTicket, groupStillNeeded
             )
             logOwnershipDeferred(moduleId, "requestEngine")
             engineOwnershipGate.deferGroupAction(moduleId) {
@@ -207,7 +209,7 @@ class MediaSessionManager(
         }
         if (asyncRelease != null) {
             queuePendingEngineRequest(
-                moduleId, scope, sessionId, intent, onReady, "requestEngine", onFailed, acceptTicket
+                moduleId, scope, sessionId, intent, onReady, "requestEngine", onFailed, acceptTicket, groupStillNeeded
             )
             beginAsyncFactoryRelease(moduleId, sessionId, "mediaSessionProvision") { }
             return
@@ -293,6 +295,16 @@ class MediaSessionManager(
     fun abortPendingNegotiation(moduleIds: Collection<String>) {
         if (moduleIds.isEmpty()) return
         moduleIds.forEach { id -> entries[id]?.engine?.abortPendingNegotiation() }
+    }
+
+    /** Native ICE may arrive during release or wait in the queue across PC replacement. */
+    internal fun onEngineIceStateChanged(moduleId: String, iceState: String, source: WebRtcAudioEngine) {
+        val origin = entries[moduleId] ?: return
+        if (origin.engine !== source) return
+        runOnCoordinatorTurn {
+            if (entries[moduleId] !== origin) return@runOnCoordinatorTurn
+            onIceStateChanged(moduleId, iceState)
+        }
     }
 
     fun onIceStateChanged(moduleId: String, iceState: String) {
@@ -944,6 +956,7 @@ class MediaSessionManager(
         origin: String,
         onFailed: (() -> Unit)? = null,
         acceptTicket: Long? = null,
+        groupStillNeeded: (() -> Boolean)? = null,
     ) {
         pendingEngineRequests.computeIfAbsent(moduleId) { mutableListOf() }
             .add(
@@ -955,6 +968,7 @@ class MediaSessionManager(
                     onReady = onReady,
                     onFailed = onFailed,
                     acceptTicket = acceptTicket,
+                    groupStillNeeded = groupStillNeeded,
                 )
             )
         MediaObservabilityLog.mediaReleaseDeferredCreate(moduleId, scope, intent, sessionId)
@@ -971,6 +985,11 @@ class MediaSessionManager(
     ) {
         var groupEngine: WebRtcAudioEngine? = null
         pending.forEach { request ->
+            // A queued GROUP join may have been suspended or replaced while the old PC closed.
+            if (request.scope == MediaBearerScope.GROUP && request.groupStillNeeded?.invoke() == false) {
+                request.onFailed?.invoke()
+                return@forEach
+            }
             if (request.scope == MediaBearerScope.GROUP && groupEngine != null) {
                 val live = getState(moduleId)
                 MediaObservabilityLog.mediaProvisionCoalesced(

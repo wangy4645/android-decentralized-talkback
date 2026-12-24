@@ -2065,6 +2065,12 @@ class TalkbackCoordinator(
             )
         }
         if (existing != null) return existing
+        if (session.type == SessionType.GROUP &&
+            !allowsGroupMediaNegotiation(session, allowResuming = true)
+        ) {
+            logGroupMediaSuppressed(session, "getOrCreateMeshEngine")
+            error("GROUP_MEDIA_SUPPRESSED getOrCreateMeshEngine session=${session.id} peer=$moduleId")
+        }
         rejectForbiddenConferencePeerConnection(session, moduleId)
         if (isConferenceSession(session)) {
             conferenceJoinLatencyTracker.onPeerConnectionCreated(session.id, moduleId)
@@ -5875,16 +5881,26 @@ class TalkbackCoordinator(
             )
         }
 
+        val wasMember = remote.moduleId in session.memberModules
+        fun inviteStillNeeded() = sessions[sessionId] === session &&
+            allowsGroupBackgroundMediaNegotiation(session) &&
+            (!wasMember || remote.moduleId in session.memberModules)
         pendingGroupInviteEngineProvisionKeys.add(provisionKey)
         val payloadBase = groupPayloadBase(session)
         mediaRegistry.requestGroupEngine(
             remoteModuleId = moduleId,
             sessionId = sessionId,
+            stillNeeded = ::inviteStillNeeded,
             onReady = { engine ->
                 runOnCoordinator {
                     pendingGroupInviteEngineProvisionKeys.remove(provisionKey)
                     val live = sessions[sessionId] ?: return@runOnCoordinator
                     if (live.type != SessionType.GROUP) return@runOnCoordinator
+                    if (mediaRegistry.getGroup(moduleId) !== engine) return@runOnCoordinator
+                    if (!inviteStillNeeded()) {
+                        logGroupMediaSuppressed(live, "requestGroupEngine.onReady")
+                        return@runOnCoordinator
+                    }
                     if (remoteSignalingInFlight(live, moduleId)) return@runOnCoordinator
                     if (!iceRestartForOffer && groupMeshReconciler.hasRecentJoinOffer(channelId, moduleId)) {
                         // A GROUP_JOIN offer for this PC was sent moments ago by a coalesced
@@ -9830,6 +9846,18 @@ class TalkbackCoordinator(
 
     internal fun testHasGroupEngine(moduleId: String): Boolean = runOnCoordinatorSync {
         mediaRegistry.getGroup(moduleId) != null
+    }
+
+    internal fun testCreateGroupEngine(sessionId: String, moduleId: String): Boolean = runOnCoordinatorSync {
+        val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+        meshEngineFor(session, moduleId)
+        true
+    }
+
+    internal fun testReleaseGroupEngine(moduleId: String): Boolean = runOnCoordinatorSync {
+        if (mediaRegistry.getGroup(moduleId) == null) return@runOnCoordinatorSync false
+        mediaRegistry.releaseGroup(moduleId)
+        true
     }
 
     internal fun testIsSessionCapturing(sessionId: String): Boolean = runOnCoordinatorSync {
@@ -14413,6 +14441,22 @@ class TalkbackCoordinator(
             )
             return
         }
+        val groupEngine = if (session.type == SessionType.GROUP) {
+            if (!allowsGroupMediaNegotiation(session, allowResuming = true)) return
+            val peerId = caller.moduleId.value
+            val current = mediaRegistry.getGroup(peerId)
+            if (current == null || IceConnectivity.isClosed(current.iceConnectionState())) {
+                val wasMember = caller.moduleId in session.memberModules
+                log("GROUP_JOIN_ENGINE_DEFERRED session=${session.id} peer=$peerId")
+                requestMeshEngineForJoin(session, peerId) {
+                    if (!wasMember || caller.moduleId in session.memberModules) {
+                        acceptGroupJoin(session, signal, fromPeer)
+                    }
+                }
+                return
+            }
+            current
+        } else null
         if (session.type == SessionType.CONFERENCE) {
             ensureConferenceParticipantInRoster(session, caller, fromPeer)
         }
@@ -14499,7 +14543,7 @@ class TalkbackCoordinator(
             }
             channelId?.let { groupMeshReconciler.markIceRestartAccepted(it, peerId) }
             session.remotePeersByModule[peerId] = fromPeer
-            val engine = getOrCreateMeshEngine(session, peerId)
+            val engine = groupEngine ?: getOrCreateMeshEngine(session, peerId)
             wireIceCallback(session, peerId, engine)
             val restartCtx = mediaRecoveryTraceContext(
                 session,
@@ -14580,7 +14624,10 @@ class TalkbackCoordinator(
         }
         session.remotePeersByModule[caller.moduleId.value] = fromPeer
         session.memberModules.add(caller.moduleId)
-        val engine = acquireMeshEngine(session, caller.moduleId.value, forReconnect = false)
+        val engine = groupEngine?.also {
+            qosMonitor.resetMesh(MediaBearerScope.GROUP, caller.moduleId.value)
+            session.meshCompletedModules.remove(caller.moduleId.value)
+        } ?: acquireMeshEngine(session, caller.moduleId.value, forReconnect = false)
         wireIceCallback(session, caller.moduleId.value, engine)
         observeRecoveryOfferIngress(
             sessionId = session.id,
@@ -20720,7 +20767,7 @@ class TalkbackCoordinator(
         onReady: (WebRtcAudioEngine) -> Unit
     ) {
         val existing = meshEngineForSession(session, peerId)
-        if (existing != null) {
+        if (existing != null && (isConferenceSession(session) || !IceConnectivity.isClosed(existing.iceConnectionState()))) {
             onReady(existing)
             return
         }
@@ -20735,12 +20782,28 @@ class TalkbackCoordinator(
                 }
             } else {
                 { ready, failed ->
-                    mediaRegistry.requestGroupEngine(peerId, session.id, ready, failed)
+                    mediaRegistry.requestGroupEngine(peerId, session.id, ready, failed, stillNeeded = {
+                        val needed = sessions[session.id] === session &&
+                            allowsGroupMediaNegotiation(session, allowResuming = true)
+                        if (!needed) log("GROUP_JOIN_ENGINE_STALE session=${session.id} peer=$peerId")
+                        needed
+                    })
                 }
             }
         request(
             { engine ->
-                runOnCoordinator { onReady(engine) }
+                runOnCoordinator {
+                    if (session.type == SessionType.GROUP &&
+                        (sessions[session.id] !== session ||
+                            !allowsGroupMediaNegotiation(session, allowResuming = true) ||
+                            mediaRegistry.getGroup(peerId) !== engine ||
+                            IceConnectivity.isClosed(engine.iceConnectionState()))
+                    ) {
+                        log("GROUP_JOIN_ENGINE_STALE session=${session.id} peer=$peerId")
+                        return@runOnCoordinator
+                    }
+                    onReady(engine)
+                }
             },
             {
                 runOnCoordinator {
@@ -25688,6 +25751,30 @@ class TalkbackCoordinator(
 
     private fun isMeshRepairSuppressed(channelId: String): Boolean =
         System.currentTimeMillis() < (suppressMeshRepairUntilMsByChannel[channelId] ?: 0L)
+
+    private fun allowsGroupBackgroundMediaNegotiation(session: TalkbackSession): Boolean {
+        if (session.type != SessionType.GROUP) return true
+        return session.disposition == SessionDisposition.ACTIVE
+    }
+
+    private fun allowsGroupMediaNegotiation(
+        session: TalkbackSession,
+        allowResuming: Boolean,
+    ): Boolean {
+        if (session.type != SessionType.GROUP) return true
+        return when (session.disposition) {
+            SessionDisposition.ACTIVE -> true
+            SessionDisposition.RESUMING -> allowResuming
+            else -> false
+        }
+    }
+
+    private fun logGroupMediaSuppressed(session: TalkbackSession, path: String) {
+        log(
+            "GROUP_MEDIA_SUPPRESSED path=$path session=${session.id} " +
+                "disposition=${session.disposition} accepted=${session.accepted}"
+        )
+    }
 
     private fun notifyConferenceTransportChanged(
         session: TalkbackSession,

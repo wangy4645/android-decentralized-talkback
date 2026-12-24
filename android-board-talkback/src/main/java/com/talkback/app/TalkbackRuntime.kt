@@ -710,6 +710,15 @@ class TalkbackRuntime(
     internal fun testIsSessionCapturing(sessionId: String): Boolean =
         coordinator.testIsSessionCapturing(sessionId)
 
+    internal fun testHasGroupEngine(moduleId: String): Boolean =
+        coordinator.testHasGroupEngine(moduleId)
+
+    internal fun testCreateGroupEngine(sessionId: String, moduleId: String): Boolean =
+        runCatching { coordinator.testCreateGroupEngine(sessionId, moduleId) }.getOrDefault(false)
+
+    internal fun testReleaseGroupEngine(moduleId: String): Boolean =
+        coordinator.testReleaseGroupEngine(moduleId)
+
     internal fun testCanPublishConferenceAudio(sessionId: String): Boolean =
         coordinator.testCanPublishConferenceAudio(sessionId)
 
