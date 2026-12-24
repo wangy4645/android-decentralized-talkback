@@ -73,8 +73,12 @@ sealed interface EdgeFact {
     data class IceState(val generation: Long, val state: String) : EdgeFact
     /** Whether the engine can legally build an ICE-restart offer on this generation right now. */
     data class RestartCapability(val generation: Long, val legal: Boolean) : EdgeFact
-    /** Remote answerer asked us (offerer) to re-offer. */
-    data class ReofferRequested(val generation: Long) : EdgeFact
+    /**
+     * Remote answerer asked us (offerer) to re-offer.
+     * A wire hint may be UNKNOWN_GENERATION (-1) before the first offer. Null marks local
+     * GPLB recovery. The numeric value must never update the local PC generation.
+     */
+    data class ReofferRequested(val remoteGenerationHint: Long? = null) : EdgeFact
     data class RebuildCompleted(val newGeneration: Long) : EdgeFact
     data class PeerReachability(val reachable: Boolean) : EdgeFact
 }

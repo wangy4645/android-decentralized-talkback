@@ -92,25 +92,28 @@ class EdgeLinkController(
             is EdgeFact.IceState -> withGeneration(key, fact.generation, now, out) { r ->
                 onIce(r, fact.state, now, out)
             }
-            is EdgeFact.ReofferRequested -> withGeneration(key, fact.generation, now, out) { r ->
-                if (r.role != EdgeRole.OFFERER) return@withGeneration
+            is EdgeFact.ReofferRequested -> {
+                val r = records[key] ?: return out
+                if (r.role != EdgeRole.OFFERER) return out
                 when (r.state) {
                     EdgeLinkState.CONNECTED,
                     EdgeLinkState.RESTARTING,
                     EdgeLinkState.REBUILDING,
                     EdgeLinkState.FAILED,
                     EdgeLinkState.AWAITING_OFFER -> Unit
-                    EdgeLinkState.IDLE -> fillSlots(now, out)
+                    EdgeLinkState.IDLE -> Unit
                     EdgeLinkState.OFFER_SENT -> {
-                        // Answerer missed the offer: same-lineage retransmit, do not burn restart budget.
-                        arm(r, EdgeDeadline.ANSWER, now)
-                        out += EdgeAction.SendOffer(
-                            r.key,
-                            r.generation,
-                            iceRestart = false,
-                            retransmitOfLineage = r.pendingLineage,
-                        )
-                        emit(r, r.state, "REOFFER_REQUESTED_RETRANSMIT", now)
+                        // Same-lineage retransmit only for wire reoffers (non-null hint); never slide ANSWER deadline.
+                        val lineage = r.pendingLineage
+                        if (lineage != null && fact.remoteGenerationHint != null) {
+                            out += EdgeAction.SendOffer(
+                                r.key,
+                                r.generation,
+                                iceRestart = false,
+                                retransmitOfLineage = lineage,
+                            )
+                            emit(r, r.state, "REOFFER_REQUESTED_RETRANSMIT", now)
+                        }
                     }
                     EdgeLinkState.ICE_CHECKING, EdgeLinkState.DEGRADED ->
                         escalateOfferer(r, "REOFFER_REQUESTED", now, out)

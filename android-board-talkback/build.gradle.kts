@@ -436,6 +436,7 @@ android {
                     "com/talkback/core/session/GroupMeshReconcilerTest.kt",
                     "com/talkback/core/model/GroupReofferRequestPayloadTest.kt",
                     "com/talkback/core/grouphealth/GroupRuntimeHealthProjectorTest.kt",
+                    "com/talkback/core/grouphealth/EdgeLinkUnreachableProjectionTest.kt",
                     "com/talkback/core/grouphealth/TopologySnapshotLoggerTest.kt",
                 ),
         )

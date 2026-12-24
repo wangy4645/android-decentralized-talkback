@@ -19645,9 +19645,8 @@ class TalkbackCoordinator(
         if (edgeLinkOwnsNegotiation(session, remoteModuleId)) {
             val channelId = session.channelId ?: return false
             val key = EdgeKey(channelId, remoteModuleId)
-            val gen = edgeLinkGeneration(remoteModuleId)
             val actions = mutableListOf<EdgeAction>()
-            actions += edgeLinkShadow.onFact(key, EdgeFact.ReofferRequested(gen))
+            actions += edgeLinkShadow.onFact(key, EdgeFact.ReofferRequested(remoteGenerationHint = null))
             logEdgeLinkShadowActions(actions, "GPLB_PC_UNAVAILABLE")
             lastGplbPcUnavailableRecoveryMsByKey[recoveryKey] = nowMs
             log(
@@ -23497,9 +23496,13 @@ class TalkbackCoordinator(
             return
         }
         edgeLinkLastInboundReofferAtMs[peerId] = nowMs
-        val gen = payload?.generation?.takeIf { it > 0L } ?: edgeLinkGeneration(peerId)
-        log("EDGE_LINK_EXEC ch=$ch peer=$peerId action=INBOUND_REOFFER result=ACCEPTED gen=$gen")
-        edgeLinkShadowFact(session, peerId, EdgeFact.ReofferRequested(gen))
+        val remoteGenHint = payload?.generation
+        val localGen = edgeLinkGeneration(peerId)
+        log(
+            "EDGE_LINK_EXEC ch=$ch peer=$peerId action=INBOUND_REOFFER result=ACCEPTED " +
+                "remoteGen=${remoteGenHint ?: "NONE"} localGen=$localGen"
+        )
+        edgeLinkShadowFact(session, peerId, EdgeFact.ReofferRequested(remoteGenHint))
     }
 
     private fun executeEdgeLinkSendOffer(
