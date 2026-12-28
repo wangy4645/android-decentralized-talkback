@@ -5349,6 +5349,7 @@ class TalkbackCoordinator(
                     pendingGroupAcceptEngineProvisionKeys.remove(provisionKey)
                     val live = sessions[session.id] ?: return@runOnCoordinator
                     if (live.type != SessionType.GROUP) return@runOnCoordinator
+                    if (live !== session || mediaRegistry.getGroup(moduleId) !== engine) return@runOnCoordinator
                     if (!allowsGroupMediaNegotiation(live, allowResuming = true)) {
                         logGroupMediaSuppressed(live, "acceptGroupEngine.onReady")
                         return@runOnCoordinator
@@ -5411,7 +5412,8 @@ class TalkbackCoordinator(
         engine: WebRtcAudioEngine,
         acceptPath: GroupInviteInboundExecutionSupport.AcceptPath,
     ) {
-        if (sessions[signal.sessionId]?.id != session.id) {
+        val live = sessions[signal.sessionId]
+        if (live !== session) {
             log(
                 "[${session.traceId}] Group accept completion skipped: session=${signal.sessionId} " +
                     "reason=session_gone"
@@ -5419,7 +5421,7 @@ class TalkbackCoordinator(
             return
         }
         if (session.type == SessionType.GROUP &&
-            !groupAcceptCallbackStillCurrent(session, session, payload, caller.moduleId.value)
+            !groupAcceptCallbackStillCurrent(live, session, payload, caller.moduleId.value)
         ) {
             log(
                 "GROUP_ACCEPT_CALLBACK_STALE session=${session.id} remote=${caller.moduleId.value} " +
@@ -6001,7 +6003,7 @@ class TalkbackCoordinator(
                     ) &&
                     invitee.moduleId.value in
                     GroupMembershipSupport.canonicalMemberModuleIds(session).map { it.value } &&
-                    (meshIceState(MediaBearerScope.GROUP, invitee.moduleId.value) != "CONNECTED")
+                    !isGroupPeerMediaConnected(invitee.moduleId.value)
             }
             if (reconnect.isEmpty()) return 0
             return reconnectExistingGroupMeshPeers(session, reconnect)
@@ -6309,7 +6311,7 @@ class TalkbackCoordinator(
         return true
     }
 
-    /** Re-offer to roster members that are already in the mesh but lost ICE (GROUP_JOIN only). */
+    /** Reconnect a roster member with a fresh invite for a missing PC or a GROUP_JOIN restart for a live PC. */
     private fun reconnectExistingGroupMeshPeers(
         session: TalkbackSession,
         reconnect: List<EndpointAddress>
@@ -6373,19 +6375,29 @@ class TalkbackCoordinator(
                 )
                 return@forEach
             }
-            lastGroupMeshReconnectMsByPeer[moduleId] = now
             val peer = discoveredByModule[moduleId]
             if (peer == null) {
                 log("${sessionTag(session)} Group reconnect skipped: $moduleId not discovered ice=$ice")
                 return@forEach
             }
+            val engine = mediaRegistry.getGroup(moduleId)
+            if (engine == null || IceConnectivity.isClosed(engine.iceConnectionState())) {
+                if (edgeLinkOwnsNegotiation(session, moduleId)) return@forEach
+                // A fresh PC needs its first offer. ICE restart is only legal on an existing PC.
+                // Use the normal invite path so release, offerer role and lineage are serialized.
+                dispatchGroupInviteAfterEngineProvision(
+                    session, session.local, remote, rejoin = true, iceRestartForOffer = false,
+                    configureParticipant = { it.media = MediaState.RECONNECTING },
+                )
+                return@forEach
+            }
+            lastGroupMeshReconnectMsByPeer[moduleId] = now
             session.remotePeersByModule[moduleId] = peer
             meshParticipant(session,moduleId).apply {
                 invite = InviteState.INVITING
                 invitedAtMs = System.currentTimeMillis()
                 media = MediaState.RECONNECTING
             }
-            val engine = getOrCreateMeshEngine(session, moduleId)
             wireIceCallback(session, moduleId, engine)
             if (!admitGroupL0IceRestart(session, moduleId, engine, ice)) {
                 return@forEach
@@ -6728,7 +6740,10 @@ class TalkbackCoordinator(
         sessionId: String
     ) {
         val live = sessions[sessionId] ?: return
-        if (live.type != SessionType.GROUP) return
+        if (live !== session || live.type != SessionType.GROUP) return
+        if (!allowsGroupMediaNegotiation(live, allowResuming = true) ||
+            mediaRegistry.getGroup(remote.moduleId.value) !== engine
+        ) return
         wireIceCallback(live, remote.moduleId.value, engine)
         val offerLineageId = bindGroupMeshOffererLineage(live, remote.moduleId.value, engine) ?: return
         val offer = engine.createOffer()
@@ -22961,7 +22976,15 @@ class TalkbackCoordinator(
     }
 
     private fun onMeshIceStateChanged(scope: MediaBearerScope, remoteModuleId: String, state: String) {
+        val source = mediaRegistry.meshSessionState(remoteModuleId)
         runOnCoordinator {
+            val current = mediaRegistry.meshSessionState(remoteModuleId)
+            if (source?.generation != current?.generation || source?.scope != current?.scope ||
+                (source != null && source.scope != scope)
+            ) {
+                log("MESH_ICE_STALE peer=$remoteModuleId scope=$scope source=${source?.generation} current=${current?.generation}")
+                return@runOnCoordinator
+            }
             conferenceRecoveryController.notifyIceStateChanged(remoteModuleId, state)
             val prevIce = qosMonitor.snapshot(scope, remoteModuleId)?.iceState
             qosMonitor.updateIceState(scope, remoteModuleId, state)
@@ -22976,7 +22999,7 @@ class TalkbackCoordinator(
                 edgeLinkShadowFactForPeer(
                     remoteModuleId,
                     scope,
-                    EdgeFact.IceState(edgeLinkGeneration(remoteModuleId), state)
+                    EdgeFact.IceState(source?.generation ?: EdgeLinkController.UNKNOWN_GENERATION, state)
                 )
             }
             if (state == "CHECKING" && prevIce != "CHECKING" && prevIce != "NEW") {
@@ -24442,7 +24465,7 @@ class TalkbackCoordinator(
             return false
         }
         if (moduleId in remoteModuleIds(mesh) &&
-            qosMonitor.isGroupConnected(moduleId)
+            isGroupPeerMediaConnected(moduleId)
         ) {
             log(
                 GroupLatePeerInviteDiagnosticLog.pairwiseReinviteSkipped(
@@ -24798,7 +24821,7 @@ class TalkbackCoordinator(
             edgeLinkExecLog(key, "MARK_FAILED", "LOGGED", "reason=${action.reason} retryAt=${action.retryAtMs}")
             return
         }
-        if (IceConnectivity.isConnected(meshIceStateForSession(session, peerId))) {
+        if (isGroupPeerMediaConnected(peerId)) {
             return edgeLinkExecLog(key, action.javaClass.simpleName, "SKIP", "reason=ALREADY_CONNECTED")
         }
         val role = edgeLinkRoleFor(session, peerId)
@@ -24923,7 +24946,7 @@ class TalkbackCoordinator(
             log("EDGE_LINK_EXEC ch=$ch peer=$peerId action=INBOUND_REOFFER result=SKIP reason=NOT_OFFERER")
             return
         }
-        if (IceConnectivity.isConnected(meshIceStateForSession(session, peerId))) {
+        if (isGroupPeerMediaConnected(peerId)) {
             log("EDGE_LINK_EXEC ch=$ch peer=$peerId action=INBOUND_REOFFER result=SKIP reason=ALREADY_CONNECTED")
             return
         }
@@ -25498,9 +25521,19 @@ class TalkbackCoordinator(
             .filter { it != localModuleId && it !in session.memberModules }
             .filter { isGroupMemberReconnectEligible(session, it.value) }
             .mapNotNull { endpointForDialableModule(it) }
-        val pairwiseReconnect = if (primary != null && localModuleId == primary) {
+        // When authority is split, repairing the primary's edge does not restore the
+        // authority's lost return route. Let the normal reconnect gates retry that edge.
+        val primaryHere = primary != null && localModuleId == primary
+        val repairAuthorityRoute = primary != null && !primaryHere && isGroupAdmissionAuthority(session)
+        val pairwiseReconnect = if (primaryHere || repairAuthorityRoute) {
             dialable
                 .filter { it != localModuleId && localModuleId.value < it.value }
+                .filter { peer ->
+                    primaryHere || (peer in session.memberModules &&
+                        peer.value !in session.remotePeersByModule &&
+                        !edgeLinkOwnsNegotiation(session, peer.value) &&
+                        meshIceStateForSession(session, peer.value) in setOf("DISCONNECTED", "FAILED"))
+                }
                 .filter { isGroupMemberReconnectEligible(session, it.value) }
                 .mapNotNull { endpointForDialableModule(it) }
         } else {
