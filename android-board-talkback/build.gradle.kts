@@ -431,6 +431,7 @@ android {
                     "com/talkback/app/FloorRequestVersionPersistencePressIntegrationTest.kt",
                     "com/talkback/app/FloorAuthorityParticipationIntegrationTest.kt",
                     "com/talkback/app/FloorPr4ReviewIntegrationTest.kt",
+                    "com/talkback/app/FloorPr4RapidPressIntegrationTest.kt",
                     "com/talkback/app/FloorPcUnavailableIntegrationTest.kt",
                     "com/talkback/app/FloorNaturalE4IntegrationTest.kt",
                     "com/talkback/app/FloorPr3A1LifecycleIntegrationTest.kt",

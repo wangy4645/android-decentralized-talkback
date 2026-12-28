@@ -92,6 +92,8 @@ class TalkViewModel(
     @Volatile
     private var armedPttSessionId: String? = null
     @Volatile
+    private var pttInteractionGeneration = 0L
+    @Volatile
     private var meetingStartedAtMs: Long? = null
     @Volatile
     private var wasConferenceActive = false
@@ -463,73 +465,112 @@ class TalkViewModel(
 
     fun isConferenceHost(): Boolean = lastKnownConferenceHost
 
-    suspend fun onPttDown(): PttDownResult = pttMutex.withLock {
-        syncServiceState()
-        val config = configStore.load()
-        val local = config.moduleId.trim().uppercase()
-        val initialSessionId = manager.activeChannelSession(config)?.sessionId ?: "ch:${config.defaultChannelId}"
-        PttEmitTracer.recordUiTrigger(initialSessionId, local, source = "UI_ON_PTT_DOWN")
-        if (!serviceRunning || manager.getRuntime() == null) {
-            PttEmitTracer.recordBlocked(initialSessionId, local, "UI", "SERVICE_STOPPED")
-            return PttDownResult.ServiceStopped
-        }
-        val beforeSession = manager.activeChannelSession(config)
-        if (beforeSession?.type == SessionType.CONFERENCE) {
-            PttEmitTracer.recordBlocked(
-                beforeSession?.sessionId ?: initialSessionId,
-                local,
-                "UI",
-                "MEETING_ACTIVE"
-            )
-            return PttDownResult.MeetingActive
-        }
-        manager.clearConferencePttCooldown(config.defaultChannelId)
-        manager.prioritizeNextMeshCall()
-        manager.refreshStaleGroupSession(config.defaultChannelId)
-        runCatching { manager.ensureChannelSession(config) }
-        val localKey = localEndpointKey(config)
-        val before = manager.activeChannelSession(config) ?: run {
-            PttEmitTracer.recordBlocked(initialSessionId, local, "UI", "NO_TEAMMATES")
-            return PttDownResult.NoTeammates
-        }
-        floorBusySpeaker(before, localKey, config.localPriority)?.let { busy ->
-            PttEmitTracer.recordBlocked(before.sessionId, local, "UI", "FLOOR_BUSY", "speaker=$busy")
-            return PttDownResult.FloorBusy(busy)
-        }
+    suspend fun onPttDown(): PttDownResult {
+        val awaitGrant =
+            pttMutex.withLock {
+                syncServiceState()
+                val config = configStore.load()
+                val local = config.moduleId.trim().uppercase()
+                val initialSessionId =
+                    manager.activeChannelSession(config)?.sessionId ?: "ch:${config.defaultChannelId}"
+                PttEmitTracer.recordUiTrigger(initialSessionId, local, source = "UI_ON_PTT_DOWN")
+                if (!serviceRunning || manager.getRuntime() == null) {
+                    PttEmitTracer.recordBlocked(initialSessionId, local, "UI", "SERVICE_STOPPED")
+                    return@withLock PttDownImmediate(PttDownResult.ServiceStopped)
+                }
+                val beforeSession = manager.activeChannelSession(config)
+                if (beforeSession?.type == SessionType.CONFERENCE) {
+                    PttEmitTracer.recordBlocked(
+                        beforeSession?.sessionId ?: initialSessionId,
+                        local,
+                        "UI",
+                        "MEETING_ACTIVE",
+                    )
+                    return@withLock PttDownImmediate(PttDownResult.MeetingActive)
+                }
+                manager.clearConferencePttCooldown(config.defaultChannelId)
+                manager.prioritizeNextMeshCall()
+                manager.refreshStaleGroupSession(config.defaultChannelId)
+                runCatching { manager.ensureChannelSession(config) }
+                val localKey = localEndpointKey(config)
+                val before = manager.activeChannelSession(config) ?: run {
+                    PttEmitTracer.recordBlocked(initialSessionId, local, "UI", "NO_TEAMMATES")
+                    return@withLock PttDownImmediate(PttDownResult.NoTeammates)
+                }
+                floorBusySpeaker(before, localKey, config.localPriority)?.let { busy ->
+                    PttEmitTracer.recordBlocked(before.sessionId, local, "UI", "FLOOR_BUSY", "speaker=$busy")
+                    return@withLock PttDownImmediate(PttDownResult.FloorBusy(busy))
+                }
 
-        val sessionId = before.sessionId
-        val ready = manager.isChannelMediaReady(config)
-        manager.pressPtt(sessionId)
-        val after = manager.activeChannelSession(config) ?: run {
-            PttEmitTracer.recordBlocked(sessionId, local, "UI", "SESSION_LOST_AFTER_PRESS")
-            return PttDownResult.NoTeammates
-        }
-        when (after.localPttState) {
-            PttState.IDLE -> {
-                floorBusySpeaker(after, localKey, config.localPriority)?.let { busy ->
-                    PttEmitTracer.recordBlocked(sessionId, local, "UI", "FLOOR_BUSY_AFTER_PRESS", "speaker=$busy")
-                    return PttDownResult.FloorBusy(busy)
+                val sessionId = before.sessionId
+                val ready = manager.isChannelMediaReady(config)
+                manager.pressPtt(sessionId)
+                val after = manager.activeChannelSession(config) ?: run {
+                    PttEmitTracer.recordBlocked(sessionId, local, "UI", "SESSION_LOST_AFTER_PRESS")
+                    return@withLock PttDownImmediate(PttDownResult.NoTeammates)
                 }
-            }
-            PttState.REQUEST_FLOOR -> {
-                armedPttSessionId = sessionId
-                when (val decision = awaitFloorDecision(config, localKey)) {
-                    is FloorDecision.Denied -> {
-                        armedPttSessionId = null
-                        return PttDownResult.FloorBusy(formatEndpointLabel(decision.ownerKey))
+                when (after.localPttState) {
+                    PttState.IDLE -> {
+                        floorBusySpeaker(after, localKey, config.localPriority)?.let { busy ->
+                            PttEmitTracer.recordBlocked(
+                                sessionId,
+                                local,
+                                "UI",
+                                "FLOOR_BUSY_AFTER_PRESS",
+                                "speaker=$busy",
+                            )
+                            return@withLock PttDownImmediate(PttDownResult.FloorBusy(busy))
+                        }
+                        armedPttSessionId = sessionId
+                        refreshInternal()
+                        PttDownImmediate(if (ready) PttDownResult.Ok else PttDownResult.Connecting)
                     }
-                    FloorDecision.Granted -> Unit
-                    FloorDecision.Timeout, FloorDecision.Lost -> Unit
+                    PttState.REQUEST_FLOOR -> {
+                        armedPttSessionId = sessionId
+                        PttDownAwait(
+                            interactionGen = pttInteractionGeneration,
+                            sessionId = sessionId,
+                            config = config,
+                            localKey = localKey,
+                            mediaReady = ready,
+                        )
+                    }
+                    else -> {
+                        armedPttSessionId = sessionId
+                        refreshInternal()
+                        PttDownImmediate(if (ready) PttDownResult.Ok else PttDownResult.Connecting)
+                    }
                 }
             }
-            PttState.TALK -> armedPttSessionId = sessionId
-            else -> armedPttSessionId = sessionId
+        return when (awaitGrant) {
+            is PttDownImmediate -> awaitGrant.result
+            is PttDownAwait -> {
+                val decision = awaitFloorDecision(awaitGrant.config, awaitGrant.localKey)
+                pttMutex.withLock {
+                    if (awaitGrant.interactionGen != pttInteractionGeneration) {
+                        return PttDownResult.Ok
+                    }
+                    when (decision) {
+                        is FloorDecision.Denied -> {
+                            armedPttSessionId = null
+                            PttDownResult.FloorBusy(formatEndpointLabel(decision.ownerKey))
+                        }
+                        FloorDecision.Granted,
+                        FloorDecision.Timeout,
+                        FloorDecision.Lost,
+                        -> {
+                            armedPttSessionId = awaitGrant.sessionId
+                            refreshInternal()
+                            if (awaitGrant.mediaReady) PttDownResult.Ok else PttDownResult.Connecting
+                        }
+                    }
+                }
+            }
         }
-        refreshInternal()
-        return if (ready) PttDownResult.Ok else PttDownResult.Connecting
     }
 
     suspend fun onPttUp() = pttMutex.withLock {
+        pttInteractionGeneration++
         val config = configStore.load()
         if (config.isConferenceMode()) {
             return@withLock
@@ -1684,6 +1725,16 @@ class TalkViewModel(
         }
         return moduleLabel(ownerKey)
     }
+
+    private sealed class PttDownPhase
+    private data class PttDownImmediate(val result: PttDownResult) : PttDownPhase()
+    private data class PttDownAwait(
+        val interactionGen: Long,
+        val sessionId: String,
+        val config: AppConfig,
+        val localKey: String,
+        val mediaReady: Boolean,
+    ) : PttDownPhase()
 
     private sealed class FloorDecision {
         data object Granted : FloorDecision()
