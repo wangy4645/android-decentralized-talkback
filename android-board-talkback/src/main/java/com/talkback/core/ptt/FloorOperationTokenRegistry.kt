@@ -67,6 +67,15 @@ class FloorOperationTokenRegistry {
         return version <= withdrawn
     }
 
+    @Synchronized
+    fun invalidateAll() {
+        tokensByIdentity.entries.forEach { entry ->
+            if (!entry.value.isTerminal()) {
+                entry.setValue(entry.value.withValidity(OperationTokenValidity.INVALIDATED))
+            }
+        }
+    }
+
     /** Clears in-flight tokens only; retains withdrawal watermarks for late-message isolation. */
     @Synchronized
     fun clearTokensOnly(identity: FloorOperationIdentity) {

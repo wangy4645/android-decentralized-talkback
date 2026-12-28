@@ -805,6 +805,9 @@ class TalkbackRuntime(
     internal fun testPendingFloorRequestVersion(sessionId: String): Long? =
         coordinator.testPendingFloorRequestVersion(sessionId)
 
+    internal fun testLocalFloorTokenValidity(sessionId: String): String? =
+        coordinator.testLocalFloorTokenValidity(sessionId)
+
     internal fun testInjectFloorGranted(
         sessionId: String,
         authority: EndpointAddress,
@@ -820,6 +823,26 @@ class TalkbackRuntime(
             floorVersion,
             floorEpoch,
             requestVersion
+        )
+    }
+
+    internal fun testInjectFloorControl(
+        sessionId: String,
+        type: com.talkback.core.model.SignalType,
+        authority: EndpointAddress,
+        target: EndpointAddress,
+        floorVersion: Long,
+        floorEpoch: Long,
+        requestVersion: Long?,
+    ) {
+        coordinator.testInjectFloorControl(
+            sessionId,
+            type,
+            authority,
+            target,
+            floorVersion,
+            floorEpoch,
+            requestVersion,
         )
     }
 

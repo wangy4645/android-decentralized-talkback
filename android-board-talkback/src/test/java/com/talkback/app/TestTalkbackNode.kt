@@ -34,6 +34,7 @@ class TestTalkbackNode(
     edgeRecoveryAttemptBudgetMs: Long = 15_000L,
     edgeRecoveryObservationWindowMs: Long = 30_000L,
     acquireReleaseTimeoutMs: Long = 500L,
+    moduleStaleMs: Long = 15_000L,
     discoveryService: FixedDiscoveryService? = null,
     gbcTrustWiring: com.talkback.core.session.gbc.wiring.GbcTrustWiring =
         com.talkback.core.session.gbc.wiring.TestGbcTrustWiring(),
@@ -59,7 +60,8 @@ class TestTalkbackNode(
             meshNegotiationGraceMs = meshNegotiationGraceMs,
             edgeRecoveryAttemptBudgetMs = edgeRecoveryAttemptBudgetMs,
             edgeRecoveryObservationWindowMs = edgeRecoveryObservationWindowMs,
-            acquireReleaseTimeoutMs = acquireReleaseTimeoutMs
+            acquireReleaseTimeoutMs = acquireReleaseTimeoutMs,
+            moduleStaleMs = moduleStaleMs
         ),
         mode = AudioEngineMode.STUB,
         discoveryService = discovery,

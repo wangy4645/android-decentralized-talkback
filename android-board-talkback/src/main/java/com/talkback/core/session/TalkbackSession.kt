@@ -30,6 +30,10 @@ class TalkbackSession(
     val remotePeersByModule: MutableMap<String, PeerTarget> = linkedMapOf()
     var initiatorModuleId: ModuleId? = null
     var floorAuthorityModuleId: ModuleId? = null
+    /** Floor authorities replaced after leaving the roster; late metadata must not reinstate them. */
+    val retiredFloorAuthorityModuleIds: MutableSet<String> = linkedSetOf()
+    /** After a floor authority handover, the next authority snapshot replaces the local floor baseline. */
+    var floorSnapshotAdoptPending: Boolean = false
     var groupMembers: List<EndpointAddress> = emptyList()
     /** GROUP invitees not yet in [groupMembers]; excluded from digest / HELLO. */
     val pendingInviteeEndpoints: MutableMap<String, EndpointAddress> = linkedMapOf()

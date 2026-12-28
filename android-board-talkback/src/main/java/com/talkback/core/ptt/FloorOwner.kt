@@ -110,6 +110,15 @@ class FloorOwner(
         }
     }
 
+    /** Floor authority handover: requests and grants decided under the previous authority are void. */
+    @Synchronized
+    fun resetForAuthorityHandover() {
+        tokens.invalidateAll()
+        pendingRequest = null
+        lastDecisionByIdentity.clear()
+        activeGrant = null
+    }
+
     fun createRequestToken(
         sessionId: String,
         requester: EndpointAddress,

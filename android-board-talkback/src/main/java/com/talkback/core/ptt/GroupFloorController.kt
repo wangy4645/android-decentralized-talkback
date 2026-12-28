@@ -96,6 +96,13 @@ object GroupFloorController {
         if (digest.ownerKey != null && owner == null) {
             return SnapshotResult.DEFERRED
         }
+        if (session.floorSnapshotAdoptPending) {
+            session.floorSnapshotAdoptPending = false
+            val ownerChanged = session.floor.owner() != owner
+            session.floor.restore(FloorSnapshot(owner, digest.epoch, digest.version), digest.ownerPriority)
+            if (ownerChanged) onOwnerChanged()
+            return if (ownerChanged) SnapshotResult.OWNER_CHANGED else SnapshotResult.UPDATED
+        }
         val result = session.floor.applySnapshot(
             owner,
             digest.version,
