@@ -20444,7 +20444,11 @@ class TalkbackCoordinator(
                 .filter { it != localModuleId.value || !session.localAdmissionAuthorityUnconfirmed }
                 .map { ModuleId(it) }
         if (rosterForElection.isEmpty()) return false
-        return resolveBootstrapPrimary(rosterForElection, session.channelId)?.value == senderId
+        return AnchorRanking.electForBootstrap(
+            members = rosterForElection,
+            localModuleId = localModuleId,
+            healthByModule = emptyMap(),
+        )?.primary?.value == senderId
     }
 
     private fun allowsBootstrapMembershipSnapshotAuthority(
@@ -21309,16 +21313,13 @@ class TalkbackCoordinator(
         )
     }
 
+    /** Only [resolveGroupAdmissionAuthorityId] may write admission facts, never membership roster authority alone. */
     private fun admissionFactsSenderAuthorityId(
         senderModuleId: String,
         admissionAuthorityId: String?,
-        membershipAuthorityId: String?,
     ): String? {
         if (!admissionAuthorityId.isNullOrBlank() && senderModuleId == admissionAuthorityId) {
             return admissionAuthorityId
-        }
-        if (!membershipAuthorityId.isNullOrBlank() && senderModuleId == membershipAuthorityId) {
-            return membershipAuthorityId
         }
         return null
     }
@@ -21499,31 +21500,32 @@ class TalkbackCoordinator(
             senderId != rosterAuthorityId
         ) {
             if (snapshot.floorAdmissionFactsByModuleId.isNotEmpty()) {
-                val admissionFactsAuthorityId =
-                    admissionAuthorityId?.takeIf { it.isNotBlank() } ?: senderId
-                val cycleCheck =
-                    GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
-                        session,
-                        snapshot.floorAdmissionFactsByModuleId,
-                        snapshot.rosterEpoch,
-                        incomingAuthorityModuleId = admissionFactsAuthorityId,
-                    )
-                if (!cycleCheck.compatible) {
-                    GroupFloorAdmissionDiag.logFactConflict(
-                        session,
-                        fromModuleId = senderId,
-                        membershipAuthorityModuleId = rosterAuthorityId,
-                        floorAuthorityModuleId = session.floorAuthorityModuleId?.value,
-                        factsAuthorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
-                        snapshotRosterEpoch = snapshot.rosterEpoch,
-                        check = cycleCheck,
-                    )
-                    log(
-                        "${sessionTag(session)} membershipSnapshotRejected " +
-                            "reason=ADMISSION_CYCLE_CONFLICT remoteEpoch=${snapshot.rosterEpoch} " +
-                            "from=$senderId"
-                    )
-                    return true
+                val factsWriter = admissionFactsSenderAuthorityId(senderId, admissionAuthorityId)
+                if (factsWriter != null) {
+                    val cycleCheck =
+                        GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
+                            session,
+                            snapshot.floorAdmissionFactsByModuleId,
+                            snapshot.rosterEpoch,
+                            incomingAuthorityModuleId = factsWriter,
+                        )
+                    if (!cycleCheck.compatible) {
+                        GroupFloorAdmissionDiag.logFactConflict(
+                            session,
+                            fromModuleId = senderId,
+                            membershipAuthorityModuleId = rosterAuthorityId,
+                            floorAuthorityModuleId = session.floorAuthorityModuleId?.value,
+                            factsAuthorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+                            snapshotRosterEpoch = snapshot.rosterEpoch,
+                            check = cycleCheck,
+                        )
+                        log(
+                            "${sessionTag(session)} membershipSnapshotRejected " +
+                                "reason=ADMISSION_CYCLE_CONFLICT remoteEpoch=${snapshot.rosterEpoch} " +
+                                "from=$senderId"
+                        )
+                        return true
+                    }
                 }
             }
             rememberSignalPeer(caller.moduleId.value, fromPeer)
@@ -21531,7 +21533,6 @@ class TalkbackCoordinator(
             val factsAuthorityId = admissionFactsSenderAuthorityId(
                 senderId,
                 admissionAuthorityId,
-                membershipAuthorityId,
             )
             val pruneFacts = snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
             if (factsAuthorityId != null &&
@@ -21577,36 +21578,37 @@ class TalkbackCoordinator(
             )
             return true
         }
+        var suppressAdmissionFactsOnRoster = false
         if (session.type == SessionType.GROUP && snapshot.floorAdmissionFactsByModuleId.isNotEmpty()) {
-            val factsAuthorityForPrecheck =
-                admissionFactsSenderAuthorityId(
-                    senderId,
-                    admissionAuthorityId,
-                    rosterAuthorityId,
-                ) ?: authorityId
-            val cycleCheck =
-                GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
-                    session,
-                    snapshot.floorAdmissionFactsByModuleId,
-                    snapshot.rosterEpoch,
-                    incomingAuthorityModuleId = factsAuthorityForPrecheck,
-                )
-            if (!cycleCheck.compatible) {
-                GroupFloorAdmissionDiag.logFactConflict(
-                    session,
-                    fromModuleId = caller.moduleId.value,
-                    membershipAuthorityModuleId = authorityId,
-                    floorAuthorityModuleId = session.floorAuthorityModuleId?.value,
-                    factsAuthorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
-                    snapshotRosterEpoch = snapshot.rosterEpoch,
-                    check = cycleCheck,
-                )
-                log(
-                    "${sessionTag(session)} membershipSnapshotRejected " +
-                        "reason=ADMISSION_CYCLE_CONFLICT remoteEpoch=${snapshot.rosterEpoch} " +
-                        "from=${caller.moduleId.value}"
-                )
-                return true
+            val factsWriter = admissionFactsSenderAuthorityId(senderId, admissionAuthorityId)
+            when {
+                factsWriter == null -> suppressAdmissionFactsOnRoster = true
+                else -> {
+                    val cycleCheck =
+                        GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
+                            session,
+                            snapshot.floorAdmissionFactsByModuleId,
+                            snapshot.rosterEpoch,
+                            incomingAuthorityModuleId = factsWriter,
+                        )
+                    if (!cycleCheck.compatible) {
+                        GroupFloorAdmissionDiag.logFactConflict(
+                            session,
+                            fromModuleId = caller.moduleId.value,
+                            membershipAuthorityModuleId = authorityId,
+                            floorAuthorityModuleId = session.floorAuthorityModuleId?.value,
+                            factsAuthorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+                            snapshotRosterEpoch = snapshot.rosterEpoch,
+                            check = cycleCheck,
+                        )
+                        suppressAdmissionFactsOnRoster = true
+                        log(
+                            "${sessionTag(session)} floorAdmissionFactsIgnored " +
+                                "reason=ADMISSION_CYCLE_CONFLICT remoteEpoch=${snapshot.rosterEpoch} " +
+                                "from=${caller.moduleId.value} rosterApplyContinues=true"
+                        )
+                    }
+                }
             }
         }
         rememberSignalPeer(caller.moduleId.value, fromPeer)
@@ -21682,17 +21684,19 @@ class TalkbackCoordinator(
                         )
                     }
                     val pruneFacts = snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
+                    val admissionAuthorityAfterRoster = resolveGroupAdmissionAuthorityId(session)
                     val factsAuthorityId = admissionFactsSenderAuthorityId(
                         caller.moduleId.value,
-                        admissionAuthorityId,
-                        membershipAuthorityId,
+                        admissionAuthorityAfterRoster,
                     )
                     val factsAuthorityChanging =
                         factsAuthorityId != null &&
                             session.floorAdmissionFactsAuthorityModuleId != null &&
                             session.floorAdmissionFactsAuthorityModuleId != factsAuthorityId
                     val skipFactsBecauseForceAlign = forceAlign && !factsAuthorityChanging
-                    if (!skipFactsBecauseForceAlign && factsAuthorityId != null &&
+                    if (!suppressAdmissionFactsOnRoster &&
+                        !skipFactsBecauseForceAlign &&
+                        factsAuthorityId != null &&
                         GroupFloorAdmissionSupport.admissionFactsApplyNeeded(
                             session,
                             snapshot.floorAdmissionFactsByModuleId,
@@ -21740,8 +21744,7 @@ class TalkbackCoordinator(
                 )
                 val factsAuthorityId = admissionFactsSenderAuthorityId(
                     caller.moduleId.value,
-                    admissionAuthorityId,
-                    membershipAuthorityId,
+                    resolveGroupAdmissionAuthorityId(session),
                 )
                 val pruneFactsStale = snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
                 if (session.type == SessionType.GROUP &&

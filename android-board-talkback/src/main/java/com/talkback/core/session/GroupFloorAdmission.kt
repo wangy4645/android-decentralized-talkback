@@ -687,6 +687,7 @@ object GroupFloorAdmissionSupport {
         if (senderModuleId != authorityModuleId) {
             return AdmissionFactsApplyResult(applied = false)
         }
+        val previousFactsAuthority = session.floorAdmissionFactsAuthorityModuleId
         if (!admissionFactsEpochFloor(session, snapshotRosterEpoch, authorityModuleId)) {
             return AdmissionFactsApplyResult(applied = false, rejectedStaleEpoch = true)
         }
@@ -720,6 +721,8 @@ object GroupFloorAdmissionSupport {
             senderModuleId,
         )
         bindAdmissionFactsAuthority(session, authorityModuleId)
+        val factsWriterHandover =
+            previousFactsAuthority != null && previousFactsAuthority != authorityModuleId
         var applied = false
         val localModuleId = session.local.moduleId.value
         val watermarkBefore = session.floorAdmissionFactsEpochWatermark
@@ -767,11 +770,11 @@ object GroupFloorAdmissionSupport {
                 applied = true
             }
         }
-        if (applied) {
+        if (applied || factsWriterHandover) {
             recordAdmissionFactsEpoch(session, snapshotRosterEpoch)
         }
         noteAuthorityAdmissionFactsForLocal(session, facts)
-        return AdmissionFactsApplyResult(applied = applied)
+        return AdmissionFactsApplyResult(applied = applied || factsWriterHandover)
     }
 
     fun remoteAdmissionFactsWouldBePruned(
@@ -812,6 +815,11 @@ object GroupFloorAdmissionSupport {
         }
         if (session.type == SessionType.GROUP && snapshotRosterEpoch < session.rosterEpoch) {
             return false
+        }
+        if (!incomingAuthorityModuleId.isNullOrBlank() &&
+            incomingAuthorityModuleId != session.floorAdmissionFactsAuthorityModuleId
+        ) {
+            return true
         }
         facts.forEach { (moduleId, rawId) ->
             val id = FloorAdmissionId.parse(rawId) ?: return@forEach
