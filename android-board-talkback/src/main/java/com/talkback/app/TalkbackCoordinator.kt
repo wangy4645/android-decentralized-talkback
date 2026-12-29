@@ -4608,6 +4608,10 @@ class TalkbackCoordinator(
         val releasedExistingForRejoin =
             existingEngine != null && rejoin && !qosMonitor.isConferenceConnected(moduleId)
         if (releasedExistingForRejoin) {
+            val edgeKey = "${session.id}|$moduleId"
+            lastConferenceOfferLineageByEdge.remove(edgeKey)
+            hostOutstandingConferenceOfferByEdge.remove(edgeKey)
+            lastLineageMismatchResyncKeyByEdge.remove(edgeKey)
             releasePeerMediaOnly(session, moduleId)
             if (allowProvisionRetry) {
                 log(
@@ -5460,7 +5464,7 @@ class TalkbackCoordinator(
             callee,
             caller,
             signal.sessionId,
-            encodeGroupMeshAcceptAnswer(session, payload, answer)
+            encodeMeshAcceptAnswer(session, payload, answer)
         )
         val handoffOk = sendSignalHandoff(fromPeer, acceptEnvelope)
         if (handoffOk && payload.offerLineageId != null) {
@@ -14291,7 +14295,7 @@ class TalkbackCoordinator(
                 callee,
                 caller,
                 signal.sessionId,
-                encodeGroupMeshAcceptAnswer(session, payload, answer)
+                encodeMeshAcceptAnswer(session, payload, answer)
             )
         )
         // Step B1: reconnect invite reuses the same Answerer commit seam (Q9).

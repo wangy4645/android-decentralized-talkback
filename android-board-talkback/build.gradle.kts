@@ -278,6 +278,12 @@ android {
                     "com/talkback/core/discovery/FixedDiscoveryService.kt",
                     "com/talkback/core/signaling/InMemorySignalingHub.kt",
                 ),
+            "conferenceWifiRejoinDeskOnly" to
+                listOf(
+                    "com/talkback/core/session/ConferenceHostRejoinOfferConvergenceContractTest.kt",
+                    "com/talkback/core/session/ConferenceRealizationLineageTest.kt",
+                    "com/talkback/core/session/ConferenceSameSessionRejoinAcceptanceTest.kt",
+                ),
             "authorityDigestPlaneDeskOnly" to
                 listOf(
                     "com/talkback/core/model/AuthorityDigestFreshnessTest.kt",

@@ -197,7 +197,13 @@ object ConferenceHostRejoinOfferConvergenceContract {
 
         }
 
-        if (negotiationStillOpen(ctx)) {
+        if (negotiationStillOpen(ctx) && ctx.hostOutstandingOfferPending) {
+
+            return MergeHostRejoinOfferDecision.COALESCE_TO_PENDING
+
+        }
+
+        if (ctx.admissionPhase == null && ctx.hostOutstandingOfferPending) {
 
             return MergeHostRejoinOfferDecision.COALESCE_TO_PENDING
 

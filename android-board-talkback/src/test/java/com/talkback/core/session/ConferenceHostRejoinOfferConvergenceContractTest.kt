@@ -224,6 +224,62 @@ class ConferenceHostRejoinOfferConvergenceContractTest {
 
     @Test
 
+    fun newPcGenerationWithoutOutstanding_createsNewEvenIfNegotiating() {
+
+        assertEquals(
+
+            ConferenceHostRejoinOfferConvergenceContract.MergeHostRejoinOfferDecision.CREATE_NEW_LINEAGE,
+
+            ConferenceHostRejoinOfferConvergenceContract.decideMergeHostRejoinOffer(
+
+                ctx(
+
+                    handoff = true,
+
+                    phase = ConferenceAdmissionPhase.ACCEPTING,
+
+                    outstandingPending = false,
+
+                    lineage = "CR10",
+
+                    pcGeneration = 22L,
+
+                ),
+
+            ),
+
+        )
+
+        assertEquals(
+
+            ConferenceHostRejoinOfferConvergenceContract.MergeHostRejoinOfferDecision.CREATE_NEW_LINEAGE,
+
+            ConferenceHostRejoinOfferConvergenceContract.decideMergeHostRejoinOffer(
+
+                ctx(
+
+                    handoff = false,
+
+                    phase = ConferenceAdmissionPhase.NEGOTIATING,
+
+                    outstandingPending = false,
+
+                    lineage = "CR10",
+
+                    pcGeneration = 22L,
+
+                ),
+
+            ),
+
+        )
+
+    }
+
+
+
+    @Test
+
     fun sameGenerationRepeatedRejoinWhileNegotiating_coalesces() {
 
         assertEquals(
