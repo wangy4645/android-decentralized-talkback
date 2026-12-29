@@ -10,6 +10,8 @@ enum class ChannelTaskAckStatus {
     PENDING,
     ACKED,
     UNACKED,
+    /** Deadline passed locally but issuer final roster not received yet. */
+    UNSYNCED,
 }
 
 data class ChannelTaskMember(
@@ -31,7 +33,22 @@ data class ChannelTaskSnapshot(
     val ackedCount: Int get() = members.count { it.status == ChannelTaskAckStatus.ACKED }
     val targetCount: Int get() = members.size
     val needsLocalAck: Boolean get() = phase == ChannelTaskPhase.OPEN && !localAcked
+    val cumulativeAckedModuleIds: List<String>
+        get() = members.filter { it.status == ChannelTaskAckStatus.ACKED }.map { it.moduleId }
 }
+
+data class ChannelTaskAckApplyResult(
+    val snapshot: ChannelTaskSnapshot?,
+    val progressed: Boolean,
+)
+
+data class ChannelTaskIssuerMaintenance(
+    val taskId: String,
+    val phase: ChannelTaskPhase,
+    val needsTerminalFanout: Boolean,
+    val openNeedsIssueRetry: Boolean,
+    val needsProgressResend: Boolean,
+)
 
 internal data class MutableChannelTask(
     val taskId: String,
@@ -43,6 +60,9 @@ internal data class MutableChannelTask(
     val targets: List<String>,
     val acked: MutableSet<String>,
     var phase: ChannelTaskPhase,
+    var localConfirmSubmitted: Boolean = false,
+    var finalResultSynced: Boolean = false,
+    var terminalFanoutSent: Boolean = false,
 )
 
 class ChannelTaskController {
@@ -73,11 +93,12 @@ class ChannelTaskController {
         issuerModuleId: String,
         payload: TaskIssuePayload,
     ): ChannelTaskSnapshot {
-        val acked = mutableSetOf(issuerModuleId.uppercase())
+        val issuer = issuerModuleId.uppercase()
+        val acked = mutableSetOf(issuer)
         val task = MutableChannelTask(
             taskId = payload.taskId,
             channelId = payload.channelId,
-            issuerModuleId = issuerModuleId.uppercase(),
+            issuerModuleId = issuer,
             title = payload.title,
             body = payload.body,
             deadlineEpochMs = payload.deadlineEpochMs,
@@ -86,13 +107,9 @@ class ChannelTaskController {
             phase = ChannelTaskPhase.OPEN,
         )
         tasks[payload.taskId] = task
-        return toSnapshot(task, issuerModuleId)
+        return toSnapshot(task, issuer)
     }
 
-    /**
-     * @return true if this is a new task for [localModuleId] (show banner).
-     * Duplicate ISSUE still reports whether a re-ACK should be sent.
-     */
     fun onIssue(
         issuerModuleId: String,
         payload: TaskIssuePayload,
@@ -110,7 +127,7 @@ class ChannelTaskController {
             val latest = tasks[payload.taskId] ?: existing
             val shouldReack = latest.phase == ChannelTaskPhase.OPEN &&
                 local in latest.targets &&
-                local in latest.acked
+                (local in latest.acked || latest.localConfirmSubmitted)
             return if (shouldReack) IssueResult.DuplicateResendAck(toSnapshot(latest, local))
             else IssueResult.Duplicate(toSnapshot(latest, local))
         }
@@ -132,26 +149,102 @@ class ChannelTaskController {
         return IssueResult.New(toSnapshot(task, local))
     }
 
-    fun onAck(fromModuleId: String, payload: TaskAckPayload, nowMs: Long): ChannelTaskSnapshot? {
+    /**
+     * Member → issuer: confirms [fromModuleId] only (payload must not carry ackedBy).
+     */
+    fun onMemberAck(
+        fromModuleId: String,
+        payload: TaskAckPayload,
+        localIssuerModuleId: String,
+        nowMs: Long,
+    ): ChannelTaskAckApplyResult {
+        if (payload.ackedBy != null) {
+            return ChannelTaskAckApplyResult(null, progressed = false)
+        }
+        val from = fromModuleId.uppercase()
+        val issuer = localIssuerModuleId.uppercase()
+        val task = tasks[payload.taskId] ?: return ChannelTaskAckApplyResult(null, progressed = false)
+        if (task.issuerModuleId != issuer) {
+            return ChannelTaskAckApplyResult(null, progressed = false)
+        }
+        expireIfDue(task.taskId, nowMs)
+        val latest = tasks[payload.taskId] ?: return ChannelTaskAckApplyResult(null, progressed = false)
+        val snap = toSnapshot(latest, issuer)
+        if (latest.phase != ChannelTaskPhase.OPEN) {
+            return ChannelTaskAckApplyResult(snap, progressed = false)
+        }
+        if (from !in latest.targets) {
+            return ChannelTaskAckApplyResult(snap, progressed = false)
+        }
+        if (from in latest.acked) {
+            return ChannelTaskAckApplyResult(snap, progressed = false)
+        }
+        latest.acked += from
+        return ChannelTaskAckApplyResult(toSnapshot(latest, issuer), progressed = true)
+    }
+
+    /**
+     * Issuer → members: cumulative ack roster (monotonic merge, never removes confirmed members).
+     */
+    fun onAckProgress(
+        issuerModuleId: String,
+        payload: TaskAckPayload,
+        localModuleId: String,
+        nowMs: Long,
+    ): ChannelTaskAckApplyResult {
+        val list = payload.ackedBy ?: return ChannelTaskAckApplyResult(null, progressed = false)
+        val issuer = issuerModuleId.uppercase()
+        val latest = tasks[payload.taskId] ?: return ChannelTaskAckApplyResult(null, progressed = false)
+        if (issuer != latest.issuerModuleId) {
+            return ChannelTaskAckApplyResult(
+                toSnapshot(latest, localModuleId),
+                progressed = false,
+            )
+        }
+        expireIfDue(latest.taskId, nowMs)
+        val task = tasks[payload.taskId] ?: return ChannelTaskAckApplyResult(null, progressed = false)
+        if (task.phase != ChannelTaskPhase.OPEN) {
+            return ChannelTaskAckApplyResult(toSnapshot(task, localModuleId), progressed = false)
+        }
+        val before = task.acked.size
+        mergeAllowedAcks(task, list)
+        val progressed = task.acked.size > before
+        return ChannelTaskAckApplyResult(
+            toSnapshot(task, localModuleId),
+            progressed = progressed,
+        )
+    }
+
+    fun ackLocal(taskId: String, localModuleId: String, nowMs: Long): ChannelTaskSnapshot? {
+        val local = localModuleId.uppercase()
+        val task = tasks[taskId] ?: return null
+        expireIfDue(taskId, nowMs)
+        val latest = tasks[taskId] ?: return null
+        if (latest.phase != ChannelTaskPhase.OPEN) return toSnapshot(latest, local)
+        if (local == latest.issuerModuleId) return toSnapshot(latest, local)
+        if (local !in latest.targets) return toSnapshot(latest, local)
+        latest.localConfirmSubmitted = true
+        latest.acked += local
+        return toSnapshot(latest, local)
+    }
+
+    fun onClose(
+        fromModuleId: String,
+        payload: TaskClosePayload,
+        localModuleId: String,
+        nowMs: Long,
+    ): ChannelTaskSnapshot? {
         val from = fromModuleId.uppercase()
         val task = tasks[payload.taskId] ?: return null
         expireIfDue(task.taskId, nowMs)
         val latest = tasks[payload.taskId] ?: return null
-        if (latest.phase != ChannelTaskPhase.OPEN) return toSnapshot(latest, from)
-        if (from !in latest.targets) return toSnapshot(latest, from)
-        latest.acked += from
-        return toSnapshot(latest, from)
-    }
-
-    fun ackLocal(taskId: String, localModuleId: String, nowMs: Long): ChannelTaskSnapshot? {
-        return onAck(localModuleId, TaskAckPayload(taskId), nowMs)
-    }
-
-    fun onClose(fromModuleId: String, payload: TaskClosePayload, nowMs: Long): ChannelTaskSnapshot? {
-        val task = tasks[payload.taskId] ?: return null
-        if (fromModuleId.uppercase() != task.issuerModuleId) return toSnapshot(task, fromModuleId)
-        expireIfDue(task.taskId, nowMs)
-        val latest = tasks[payload.taskId] ?: return null
+        if (from != latest.issuerModuleId) {
+            return toSnapshot(latest, localModuleId)
+        }
+        if (payload.ackedBy != null) {
+            applyFinalAckRoster(latest, payload.ackedBy)
+            latest.finalResultSynced = true
+        }
         if (latest.phase == ChannelTaskPhase.OPEN) {
             latest.phase = if (payload.phase == ChannelTaskPhase.EXPIRED) {
                 ChannelTaskPhase.EXPIRED
@@ -159,15 +252,25 @@ class ChannelTaskController {
                 ChannelTaskPhase.CLOSED
             }
         }
-        return toSnapshot(latest, fromModuleId)
+        return toSnapshot(latest, localModuleId)
     }
 
     fun closeLocal(taskId: String, issuerModuleId: String, nowMs: Long): ChannelTaskSnapshot? {
+        val issuer = issuerModuleId.uppercase()
         return onClose(
-            issuerModuleId,
-            TaskClosePayload(taskId, ChannelTaskPhase.CLOSED),
+            issuer,
+            TaskClosePayload(
+                taskId = taskId,
+                phase = ChannelTaskPhase.CLOSED,
+                ackedBy = tasks[taskId]?.let { cumulativeAckList(it) },
+            ),
+            issuer,
             nowMs,
-        )
+        )?.also { tasks[taskId]?.terminalFanoutSent = true }
+    }
+
+    fun markTerminalFanoutSent(taskId: String) {
+        tasks[taskId]?.terminalFanoutSent = true
     }
 
     fun pendingRetryTargets(taskId: String, nowMs: Long): List<String> {
@@ -180,14 +283,59 @@ class ChannelTaskController {
     fun openIssuerTaskIds(issuerModuleId: String, nowMs: Long): List<String> {
         val issuer = issuerModuleId.uppercase()
         return tasks.values.mapNotNull { task ->
+            if (task.issuerModuleId != issuer) return@mapNotNull null
             expireIfDue(task.taskId, nowMs)
             val latest = tasks[task.taskId] ?: return@mapNotNull null
-            if (latest.issuerModuleId == issuer && latest.phase == ChannelTaskPhase.OPEN) {
-                latest.taskId
-            } else {
-                null
-            }
+            if (latest.phase == ChannelTaskPhase.OPEN) latest.taskId else null
         }
+    }
+
+    fun issuerMaintenance(
+        issuerModuleId: String,
+        nowMs: Long,
+    ): List<ChannelTaskIssuerMaintenance> {
+        val issuer = issuerModuleId.uppercase()
+        return tasks.values.mapNotNull { task ->
+            if (task.issuerModuleId != issuer) return@mapNotNull null
+            expireIfDue(task.taskId, nowMs)
+            val latest = tasks[task.taskId] ?: return@mapNotNull null
+            if (latest.phase != ChannelTaskPhase.OPEN && !latest.finalResultSynced) {
+                latest.finalResultSynced = true
+            }
+            val pending = latest.targets.filter { it !in latest.acked }
+            ChannelTaskIssuerMaintenance(
+                taskId = latest.taskId,
+                phase = latest.phase,
+                needsTerminalFanout = latest.phase != ChannelTaskPhase.OPEN &&
+                    !latest.terminalFanoutSent,
+                openNeedsIssueRetry = latest.phase == ChannelTaskPhase.OPEN && pending.isNotEmpty(),
+                needsProgressResend = latest.phase == ChannelTaskPhase.OPEN && latest.acked.size > 1,
+            )
+        }
+    }
+
+    fun cumulativeAckListForTask(taskId: String, nowMs: Long): List<String>? {
+        expireIfDue(taskId, nowMs)
+        val task = tasks[taskId] ?: return null
+        return cumulativeAckList(task)
+    }
+
+    private fun cumulativeAckList(task: MutableChannelTask): List<String> {
+        return task.targets.filter { it in task.acked }.distinct()
+    }
+
+    private fun mergeAllowedAcks(task: MutableChannelTask, ackedBy: List<String>) {
+        val allowed = ackedBy.map { it.uppercase() }.filter { it in task.targets }.toSet()
+        task.acked.add(task.issuerModuleId)
+        task.acked.addAll(allowed)
+    }
+
+    private fun applyFinalAckRoster(task: MutableChannelTask, ackedBy: List<String>?) {
+        if (ackedBy == null) return
+        val allowed = ackedBy.map { it.uppercase() }.filter { it in task.targets }.toSet()
+        task.acked.clear()
+        task.acked.add(task.issuerModuleId)
+        task.acked.addAll(allowed)
     }
 
     private fun expireIfDue(taskId: String, nowMs: Long) {
@@ -210,6 +358,7 @@ class ChannelTaskController {
             val status = when {
                 id in task.acked -> ChannelTaskAckStatus.ACKED
                 task.phase == ChannelTaskPhase.OPEN -> ChannelTaskAckStatus.PENDING
+                !task.finalResultSynced -> ChannelTaskAckStatus.UNSYNCED
                 else -> ChannelTaskAckStatus.UNACKED
             }
             ChannelTaskMember(id, status)

@@ -1149,7 +1149,6 @@ class TalkViewModel(
     fun localModuleId(): String = configStore.load().moduleId.trim().uppercase()
 
     private fun channelTaskBanner(config: AppConfig): ChannelTaskBannerUi {
-        runCatching { manager.retryOpenChannelTasks(config) }
         val list = manager.listChannelTasks(config)
         _channelTasks.value = list
         val local = config.moduleId.trim().uppercase()

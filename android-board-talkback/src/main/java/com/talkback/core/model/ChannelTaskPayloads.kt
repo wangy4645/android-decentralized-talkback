@@ -63,15 +63,27 @@ data class TaskIssuePayload(
 
 data class TaskAckPayload(
     val taskId: String,
+    val ackedBy: List<String>? = null,
 ) {
-    fun encode(): String = JSONObject().put("taskId", taskId).toString()
+    fun encode(): String {
+        val json = JSONObject().put("taskId", taskId)
+        if (ackedBy != null) {
+            val arr = JSONArray()
+            ackedBy.forEach { arr.put(it) }
+            json.put("ackedBy", arr)
+        }
+        return json.toString()
+    }
 
     companion object {
         fun decode(raw: String): TaskAckPayload? {
             if (raw.isBlank()) return null
             return runCatching {
-                val taskId = JSONObject(raw).optString("taskId", "")
-                if (taskId.isBlank()) null else TaskAckPayload(taskId)
+                val json = JSONObject(raw)
+                val taskId = json.optString("taskId", "")
+                if (taskId.isBlank()) return null
+                val ackedBy = if (json.has("ackedBy")) decodeAckedBy(json) else null
+                TaskAckPayload(taskId = taskId, ackedBy = ackedBy)
             }.getOrNull()
         }
     }
@@ -80,12 +92,19 @@ data class TaskAckPayload(
 data class TaskClosePayload(
     val taskId: String,
     val phase: ChannelTaskPhase,
+    val ackedBy: List<String>? = null,
 ) {
-    fun encode(): String =
-        JSONObject()
+    fun encode(): String {
+        val json = JSONObject()
             .put("taskId", taskId)
             .put("phase", phase.name)
-            .toString()
+        if (ackedBy != null) {
+            val arr = JSONArray()
+            ackedBy.forEach { arr.put(it) }
+            json.put("ackedBy", arr)
+        }
+        return json.toString()
+    }
 
     companion object {
         fun decode(raw: String): TaskClosePayload? {
@@ -97,8 +116,23 @@ data class TaskClosePayload(
                 val phase = runCatching {
                     ChannelTaskPhase.valueOf(json.optString("phase", ChannelTaskPhase.CLOSED.name))
                 }.getOrDefault(ChannelTaskPhase.CLOSED)
-                TaskClosePayload(taskId, phase)
+                TaskClosePayload(
+                    taskId = taskId,
+                    phase = phase,
+                    ackedBy = if (json.has("ackedBy")) decodeAckedBy(json) else null,
+                )
             }.getOrNull()
         }
     }
+}
+
+private fun decodeAckedBy(json: JSONObject): List<String>? {
+    val arr = json.optJSONArray("ackedBy") ?: return null
+    if (arr.length() == 0) return emptyList()
+    val out = mutableListOf<String>()
+    for (i in 0 until arr.length()) {
+        val id = arr.optString(i).trim().uppercase()
+        if (id.isNotBlank()) out += id
+    }
+    return out.distinct()
 }

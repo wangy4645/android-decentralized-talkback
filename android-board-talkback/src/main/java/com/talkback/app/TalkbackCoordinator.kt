@@ -2169,6 +2169,7 @@ class TalkbackCoordinator(
     private val videoSessionController = VideoSessionController()
     private val mediaPriorityGate = MediaPriorityGate()
     private val channelTaskController = ChannelTaskController()
+    private val channelTaskFanoutLimiter = com.talkback.core.channeltask.ChannelTaskFanoutLimiter()
     @Volatile
     private var localWatchKey: VideoNegotiationKey? = null
     @Volatile
@@ -3313,6 +3314,12 @@ class TalkbackCoordinator(
             100L,
             TimeUnit.MILLISECONDS
         )
+        scheduler.scheduleAtFixedRate(
+            { runOnCoordinator { runChannelTaskIssuerMaintenanceTick() } },
+            1_000L,
+            1_000L,
+            TimeUnit.MILLISECONDS
+        )
         log("Coordinator started port=$localSignalingPort trace=boot")
     }
 
@@ -3536,7 +3543,13 @@ class TalkbackCoordinator(
             val snap = channelTaskController.closeLocal(taskId, from.moduleId.value, now)
                 ?: error("TASK_NOT_FOUND")
             if (snap.issuerModuleId != from.moduleId.value.uppercase()) error("NOT_ISSUER")
-            fanoutTaskClose(from, TaskClosePayload(taskId, ChannelTaskPhase.CLOSED), snap)
+            val payload = TaskClosePayload(
+                taskId = taskId,
+                phase = ChannelTaskPhase.CLOSED,
+                ackedBy = snap.cumulativeAckedModuleIds,
+            )
+            fanoutTaskClose(from, payload, snap)
+            channelTaskFanoutLimiter.scheduleTerminalRetries(snap.taskId, bursts = 2)
             onChannelTaskUpdated?.invoke(snap)
             snap
         }
@@ -3548,29 +3561,64 @@ class TalkbackCoordinator(
 
     fun retryOpenChannelTasks(from: EndpointAddress) {
         runOnCoordinatorSync {
-            val now = System.currentTimeMillis()
-            channelTaskController.openIssuerTaskIds(from.moduleId.value, now).forEach { taskId ->
-                val snap = channelTaskController.snapshot(taskId, now, from.moduleId.value) ?: return@forEach
-                if (snap.phase == ChannelTaskPhase.EXPIRED) {
-                    fanoutTaskClose(from, TaskClosePayload(taskId, ChannelTaskPhase.EXPIRED), snap)
-                    onChannelTaskUpdated?.invoke(snap)
-                    return@forEach
-                }
-                val pending = channelTaskController.pendingRetryTargets(taskId, now)
-                if (pending.isEmpty()) return@forEach
-                val payload = TaskIssuePayload(
+            maintainIssuerChannelTasks(from)
+        }
+    }
+
+    private fun maintainIssuerChannelTasks(from: EndpointAddress) {
+        val now = System.currentTimeMillis()
+        val local = from.moduleId.value.uppercase()
+        val work = channelTaskController.issuerMaintenance(local, now)
+        if (work.isEmpty()) return
+        work.forEach { item ->
+            val snap = channelTaskController.snapshot(item.taskId, now, local) ?: return@forEach
+            if (item.needsTerminalFanout) {
+                val payload = TaskClosePayload(
                     taskId = snap.taskId,
-                    channelId = snap.channelId,
-                    title = snap.title,
-                    body = snap.body,
-                    deadlineEpochMs = snap.deadlineEpochMs,
-                    targets = snap.members.map { it.moduleId },
+                    phase = snap.phase,
+                    ackedBy = channelTaskController.cumulativeAckListForTask(snap.taskId, now),
                 )
-                pending.forEach { moduleId ->
-                    sendTaskSignal(from, moduleId, SignalType.TASK_ISSUE, payload.encode())
-                }
+                fanoutTaskClose(from, payload, snap)
+                channelTaskController.markTerminalFanoutSent(snap.taskId)
+                channelTaskFanoutLimiter.scheduleTerminalRetries(snap.taskId, bursts = 2)
+                onChannelTaskUpdated?.invoke(snap)
+                return@forEach
+            }
+            if (item.phase != ChannelTaskPhase.OPEN &&
+                channelTaskFanoutLimiter.tryConsumeTerminalRetry(snap.taskId)
+            ) {
+                val payload = TaskClosePayload(
+                    taskId = snap.taskId,
+                    phase = snap.phase,
+                    ackedBy = channelTaskController.cumulativeAckListForTask(snap.taskId, now),
+                )
+                fanoutTaskClose(from, payload, snap)
+            }
+            if (item.needsProgressResend &&
+                channelTaskFanoutLimiter.tryConsumeProgressRetry(snap.taskId, now)
+            ) {
+                fanoutTaskAckProgress(from, snap, now)
+            }
+            if (!item.openNeedsIssueRetry) return@forEach
+            val pending = channelTaskController.pendingRetryTargets(item.taskId, now)
+            if (pending.isEmpty()) return@forEach
+            val payload = TaskIssuePayload(
+                taskId = snap.taskId,
+                channelId = snap.channelId,
+                title = snap.title,
+                body = snap.body,
+                deadlineEpochMs = snap.deadlineEpochMs,
+                targets = snap.members.map { it.moduleId },
+            )
+            pending.forEach { moduleId ->
+                sendTaskSignal(from, moduleId, SignalType.TASK_ISSUE, payload.encode())
             }
         }
+    }
+
+    private fun runChannelTaskIssuerMaintenanceTick() {
+        val from = localEndpointAddress() ?: return
+        maintainIssuerChannelTasks(from)
     }
 
     private fun handleChannelTaskSignal(signal: SignalEnvelope) {
@@ -3594,12 +3642,37 @@ class TalkbackCoordinator(
             }
             SignalType.TASK_ACK -> {
                 val payload = TaskAckPayload.decode(signal.payload) ?: return
-                val snap = channelTaskController.onAck(signal.from.moduleId.value, payload, now) ?: return
+                val fromMod = signal.from.moduleId.value.uppercase()
+                val localMod = local.uppercase()
+                if (payload.ackedBy != null) {
+                    val progress = channelTaskController.onAckProgress(fromMod, payload, localMod, now)
+                    if (progress.progressed) {
+                        onChannelTaskUpdated?.invoke(progress.snapshot!!)
+                    }
+                    return
+                }
+                val memberAck = channelTaskController.onMemberAck(
+                    fromMod,
+                    payload,
+                    localMod,
+                    now,
+                )
+                val snap = memberAck.snapshot ?: return
+                if (!memberAck.progressed) return
                 onChannelTaskUpdated?.invoke(snap)
+                if (localMod != snap.issuerModuleId) return
+                val issuerFrom = localEndpointAddress() ?: return
+                fanoutTaskAckProgress(issuerFrom, snap, now)
+                channelTaskFanoutLimiter.scheduleProgressRetries(snap.taskId, bursts = 2)
             }
             SignalType.TASK_CLOSE -> {
                 val payload = TaskClosePayload.decode(signal.payload) ?: return
-                val snap = channelTaskController.onClose(signal.from.moduleId.value, payload, now) ?: return
+                val snap = channelTaskController.onClose(
+                    signal.from.moduleId.value,
+                    payload,
+                    local,
+                    now,
+                ) ?: return
                 onChannelTaskUpdated?.invoke(snap)
             }
             else -> Unit
@@ -3626,7 +3699,30 @@ class TalkbackCoordinator(
 
     private fun sendTaskAckToIssuer(from: EndpointAddress, snap: ChannelTaskSnapshot) {
         if (snap.issuerModuleId == from.moduleId.value.uppercase()) return
-        sendTaskSignal(from, snap.issuerModuleId, SignalType.TASK_ACK, TaskAckPayload(snap.taskId).encode())
+        sendTaskSignal(
+            from,
+            snap.issuerModuleId,
+            SignalType.TASK_ACK,
+            TaskAckPayload(taskId = snap.taskId).encode(),
+        )
+    }
+
+    private fun fanoutTaskAckProgress(
+        issuer: EndpointAddress,
+        snap: ChannelTaskSnapshot,
+        nowMs: Long,
+    ) {
+        if (snap.issuerModuleId != issuer.moduleId.value.uppercase()) return
+        val ackedBy = channelTaskController.cumulativeAckListForTask(snap.taskId, nowMs)
+            ?: snap.cumulativeAckedModuleIds
+        val payload = TaskAckPayload(taskId = snap.taskId, ackedBy = ackedBy).encode()
+        snap.members
+            .map { it.moduleId }
+            .filter { it != issuer.moduleId.value.uppercase() }
+            .forEach { moduleId ->
+                sendTaskSignal(issuer, moduleId, SignalType.TASK_ACK, payload)
+            }
+        channelTaskFanoutLimiter.markProgressSent(snap.taskId, nowMs)
     }
 
     private fun sendTaskSignal(

@@ -284,6 +284,17 @@ android {
                     "com/talkback/core/session/ConferenceRealizationLineageTest.kt",
                     "com/talkback/core/session/ConferenceSameSessionRejoinAcceptanceTest.kt",
                 ),
+            "channelTaskDeskOnly" to
+                listOf(
+                    "com/talkback/core/channeltask/ChannelTaskControllerTest.kt",
+                    "com/talkback/core/channeltask/ChannelTaskSyncDeskTest.kt",
+                    "com/talkback/core/channeltask/ChannelTaskFanoutLimiterTest.kt",
+                    "com/talkback/core/model/ChannelTaskPayloadsTest.kt",
+                    "com/talkback/app/ChannelTaskCoordinatorIntegrationTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "authorityDigestPlaneDeskOnly" to
                 listOf(
                     "com/talkback/core/model/AuthorityDigestFreshnessTest.kt",

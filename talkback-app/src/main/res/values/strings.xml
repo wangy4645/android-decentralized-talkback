@@ -559,6 +559,7 @@
     <string name="task_status_acked">Acked</string>
     <string name="task_status_pending">Pending</string>
     <string name="task_status_unacked">Unacked</string>
+    <string name="task_status_unsynced">Awaiting final roster</string>
     <string name="task_ack_action">Confirm received</string>
     <string name="task_issued_by">Issued by %1$s</string>
     <string name="task_due_in">Due in %1$s</string>

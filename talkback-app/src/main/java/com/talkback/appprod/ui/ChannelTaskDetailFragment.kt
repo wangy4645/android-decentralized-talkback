@@ -114,6 +114,8 @@ class ChannelTaskDetailFragment : Fragment() {
                     getString(R.string.task_status_pending) to R.color.tb_text_muted
                 ChannelTaskAckStatus.UNACKED ->
                     getString(R.string.task_status_unacked) to R.color.tb_text_muted
+                ChannelTaskAckStatus.UNSYNCED ->
+                    getString(R.string.task_status_unsynced) to R.color.tb_text_muted
             }
             row.findViewById<View>(R.id.viewMemberDot).setBackgroundColor(
                 ContextCompat.getColor(requireContext(), color)

@@ -559,6 +559,7 @@
     <string name="task_status_acked">已确认</string>
     <string name="task_status_pending">待确认</string>
     <string name="task_status_unacked">未确认</string>
+    <string name="task_status_unsynced">待同步最终结果</string>
     <string name="task_ack_action">确认收到</string>
     <string name="task_issued_by">发起人 %1$s</string>
     <string name="task_due_in">剩余 %1$s</string>
