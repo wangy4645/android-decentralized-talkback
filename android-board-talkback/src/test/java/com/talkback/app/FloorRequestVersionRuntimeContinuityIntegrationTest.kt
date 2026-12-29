@@ -169,13 +169,27 @@ class FloorRequestVersionRuntimeContinuityIntegrationTest {
 
     private fun m03TalkOnce(round: Int) {
         ns[2].pressPtt(sid)
-        assertTrue(
-            "M03 round $round capture",
+        val captureReady =
             waitFor(4_000) {
                 ns[2].runtime.testIsSessionCapturing(sid) &&
                     read(2) { it.ptt.state } == PttState.TALK
-            },
-        )
+            }
+        if (!captureReady) {
+            println(
+                "V07_DIAG round=$round m03Capture=false " +
+                    "capturing=${ns[2].runtime.testIsSessionCapturing(sid)} " +
+                    "ptt=${read(2) { it.ptt.state }} " +
+                    "floorOwner=${read(2) { it.floor.owner()?.moduleId?.value }} " +
+                    "floorObserved=${ns[2].runtime.testGroupFloorControlObserved(sid)}",
+            )
+            ns.forEachIndexed { idx, node ->
+                println(
+                    "V07_DIAG node=${node.moduleId.value} logsTail=" +
+                        node.snapshotLogs().takeLast(8),
+                )
+            }
+        }
+        assertTrue("M03 round $round capture", captureReady)
         ns[2].releasePtt(sid)
         assertTrue(
             "M03 round $round release",

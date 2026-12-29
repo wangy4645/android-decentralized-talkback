@@ -55,6 +55,17 @@ class TalkbackSession(
     /** Monotonic membership generation; bumped only on EVICT / authority roster apply. */
     var rosterEpoch: Long = GroupMembershipSupport.INITIAL_ROSTER_EPOCH
     /**
+     * Per-member authority roster confirmation: module id -> roster epoch when authority
+     * last confirmed that member. Independent of unrelated [rosterEpoch] bumps (e.g. sibling evict).
+     */
+    val authorityRosterConfirmedAtEpochByModule: MutableMap<String, Long> = linkedMapOf()
+    /**
+     * Per–membership-authority snapshot high-water mark. Epoch is comparable only within
+     * [membershipAuthoritySnapshotWatermarkModuleId]'s authority cycle.
+     */
+    var membershipAuthoritySnapshotWatermarkModuleId: String? = null
+    var membershipAuthoritySnapshotWatermarkMaxEpoch: Long = 0L
+    /**
      * Local floor admission id for which an authority HELLO floor snapshot has been observed.
      * Null until the current admission cycle sees a valid authority HELLO sync.
      */

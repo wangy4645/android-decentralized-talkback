@@ -24,6 +24,88 @@ object GroupMembershipSupport {
     fun isEvicted(session: TalkbackSession, moduleId: String): Boolean =
         membershipState(session, moduleId) == GroupMemberReachability.EVICTED
 
+    /**
+     * INV-MEM-001 (GROUP): member with evidence of prior successful membership, not bootstrap prefill.
+     * Bootstrap invitees stay on [session.groupMembers] before first ACCEPT / mesh completion.
+     */
+    fun hasRemoteAuthorityRosterConfirmation(session: TalkbackSession): Boolean {
+        val local = session.local.moduleId.value
+        return session.authorityRosterConfirmedAtEpochByModule.keys.any { it != local }
+    }
+
+    fun isAuthorityRosterConfirmedMember(session: TalkbackSession, moduleId: String): Boolean {
+        if (moduleId == session.local.moduleId.value) return false
+        if (isEvicted(session, moduleId)) return false
+        if (canonicalMemberModuleIds(session).none { it.value == moduleId }) return false
+        return session.authorityRosterConfirmedAtEpochByModule.containsKey(moduleId)
+    }
+
+    fun recordAuthorityRosterConfirmation(
+        session: TalkbackSession,
+        rosterEpoch: Long,
+        memberModuleIds: Collection<String>,
+        pruneAbsentFromSnapshot: Boolean = false,
+    ) {
+        val remote = memberModuleIds.filter { it != session.local.moduleId.value }.toSet()
+        if (pruneAbsentFromSnapshot) {
+            session.authorityRosterConfirmedAtEpochByModule.keys
+                .filter { it !in remote }
+                .forEach { session.authorityRosterConfirmedAtEpochByModule.remove(it) }
+        }
+        remote.forEach { session.authorityRosterConfirmedAtEpochByModule[it] = rosterEpoch }
+    }
+
+    fun clearAuthorityRosterConfirmation(session: TalkbackSession, moduleId: String) {
+        session.authorityRosterConfirmedAtEpochByModule.remove(moduleId)
+    }
+
+    private fun noteAuthorityMembershipSnapshotEpoch(
+        session: TalkbackSession,
+        membershipAuthorityModuleId: String,
+        rosterEpoch: Long,
+    ) {
+        if (session.membershipAuthoritySnapshotWatermarkModuleId != membershipAuthorityModuleId) {
+            session.membershipAuthoritySnapshotWatermarkModuleId = membershipAuthorityModuleId
+            session.membershipAuthoritySnapshotWatermarkMaxEpoch = rosterEpoch
+        } else {
+            session.membershipAuthoritySnapshotWatermarkMaxEpoch =
+                maxOf(session.membershipAuthoritySnapshotWatermarkMaxEpoch, rosterEpoch)
+        }
+    }
+
+    private fun isStaleMembershipAuthoritySnapshot(
+        session: TalkbackSession,
+        membershipAuthorityModuleId: String,
+        rosterEpoch: Long,
+    ): Boolean {
+        val wmId = session.membershipAuthoritySnapshotWatermarkModuleId ?: return false
+        if (wmId != membershipAuthorityModuleId) return false
+        return rosterEpoch < session.membershipAuthoritySnapshotWatermarkMaxEpoch
+    }
+
+    fun isEstablishedGroupMember(session: TalkbackSession, moduleId: String): Boolean {
+        if (moduleId == session.local.moduleId.value) return false
+        if (canonicalMemberModuleIds(session).none { it.value == moduleId }) return false
+        if (isAuthorityRosterConfirmedMember(session, moduleId)) return true
+        val invite = session.participants[moduleId]?.invite
+        if (invite == InviteState.INVITING || invite == InviteState.RINGING) {
+            val hasActiveAdmission =
+                session.memberFloorAdmissionByModule[moduleId]?.activeId != null
+            if (moduleId !in session.meshCompletedModules &&
+                !session.admittedPeerHistory.containsKey(moduleId) &&
+                !hasActiveAdmission
+            ) {
+                return false
+            }
+        }
+        if (moduleId in session.meshCompletedModules) return true
+        if (session.admittedPeerHistory.containsKey(moduleId)) return true
+        if (session.memberFloorAdmissionByModule[moduleId]?.activeId != null) return true
+        if (invite == InviteState.ACCEPTED) return true
+        if (membershipState(session, moduleId) == GroupMemberReachability.SUSPECT) return true
+        return false
+    }
+
     fun isIceAlive(iceState: String?): Boolean = IceConnectivity.isConnected(iceState)
 
     /**
@@ -105,6 +187,7 @@ object GroupMembershipSupport {
         if (moduleId == session.local.moduleId.value) return
         session.membershipStateByModule[moduleId] = GroupMemberReachability.EVICTED
         session.suspectSinceMsByModule.remove(moduleId)
+        clearAuthorityRosterConfirmation(session, moduleId)
     }
 
     fun syncMembershipFromGroupMembers(session: TalkbackSession) {
@@ -199,16 +282,40 @@ object GroupMembershipSupport {
             return MembershipSnapshotApplyResult.IGNORED_STALE
         }
         val memberIds = members.map { it.moduleId.value }
+        val fromAuthority = senderModuleId == authorityModuleId
+        if (fromAuthority &&
+            isStaleMembershipAuthoritySnapshot(session, authorityModuleId, rosterEpoch)
+        ) {
+            return MembershipSnapshotApplyResult.IGNORED_STALE
+        }
         val remoteHash = memberHash(channelId, rosterEpoch, memberIds)
         val localHash = memberHashForSession(session)
         // Same epoch is not enough to ignore: digest must also match. Leave+rejoin that
         // restores the prior member set must bump rosterEpoch so the snapshot applies.
         if (rosterEpoch == session.rosterEpoch && remoteHash == localHash) {
+            if (fromAuthority) {
+                recordAuthorityRosterConfirmation(
+                    session,
+                    rosterEpoch,
+                    memberIds,
+                    pruneAbsentFromSnapshot = false,
+                )
+                noteAuthorityMembershipSnapshotEpoch(session, authorityModuleId, rosterEpoch)
+            }
             return MembershipSnapshotApplyResult.IGNORED_STALE
         }
         applyGroupMembersList(session, members)
         session.memberModules.add(session.local.moduleId)
         session.rosterEpoch = rosterEpoch
+        if (fromAuthority) {
+            recordAuthorityRosterConfirmation(
+                session,
+                rosterEpoch,
+                memberIds,
+                pruneAbsentFromSnapshot = true,
+            )
+            noteAuthorityMembershipSnapshotEpoch(session, authorityModuleId, rosterEpoch)
+        }
         if (anchorEpoch > 0L) {
             session.anchorEpoch = anchorEpoch
         }

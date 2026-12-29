@@ -10311,6 +10311,14 @@ class TalkbackCoordinator(
         session.floorAuthorityModuleId?.value ?: session.initiatorModuleId?.value
     }
 
+    internal fun testGroupMeshPcGeneration(moduleId: String): Long? = runOnCoordinatorSync {
+        mediaRegistry.meshSessionState(moduleId)?.generation
+    }
+
+    internal fun testMeshRepairSuppressedUntilMs(channelId: String): Long = runOnCoordinatorSync {
+        suppressMeshRepairUntilMsByChannel[channelId] ?: 0L
+    }
+
     internal fun testHasGroupEngine(moduleId: String): Boolean = runOnCoordinatorSync {
         mediaRegistry.getGroup(moduleId) != null
     }
@@ -10809,6 +10817,26 @@ class TalkbackCoordinator(
         true
     }
 
+    internal fun testInjectCallReject(
+        fromModuleId: String,
+        sessionId: String,
+        payload: String,
+        fromPeer: PeerTarget,
+    ): Boolean = runOnCoordinatorSync {
+        val local = localEndpointAddress() ?: return@runOnCoordinatorSync false
+        val caller = EndpointAddress(ModuleId(fromModuleId), EndpointId("E01"))
+        rememberSignalPeer(fromModuleId, fromPeer)
+        val signal = buildSignedEnvelope(
+            SignalType.CALL_REJECT,
+            caller,
+            local,
+            sessionId,
+            payload,
+        )
+        handleCallReject(signal)
+        true
+    }
+
     internal data class TestPairwiseMeshObligationSnapshot(
         val edgeKey: String,
         val offerer: String,
@@ -10958,6 +10986,7 @@ class TalkbackCoordinator(
         rosterEpoch: Long,
         anchorEpoch: Long = 0L,
         sessionMode: MeshSessionMode = MeshSessionMode.GROUP,
+        reviewFacts: Map<String, String> = emptyMap(),
     ): Boolean = runOnCoordinatorSync {
         val local = localEndpointAddress() ?: return@runOnCoordinatorSync false
         val caller = EndpointAddress(ModuleId(callerModuleId), EndpointId("E01"))
@@ -10967,7 +10996,8 @@ class TalkbackCoordinator(
         val snapshot = MembershipSnapshot(
             rosterEpoch = rosterEpoch,
             anchorEpoch = anchorEpoch,
-            members = members
+            members = members,
+            floorAdmissionFactsByModuleId = reviewFacts,
         )
         val payload = GroupSessionPayload(
             sdp = "",
@@ -11367,6 +11397,71 @@ class TalkbackCoordinator(
         runOnCoordinatorSync {
             GroupFloorAdmissionSupport.activeAdmissionId(sessions[sessionId] ?: return@runOnCoordinatorSync null, moduleId)
                 ?.value
+        }
+
+    internal fun testFloorAdmissionFactsEpochWatermark(sessionId: String): Long? =
+        runOnCoordinatorSync {
+            sessions[sessionId]?.floorAdmissionFactsEpochWatermark
+        }
+
+    internal fun testFloorAdmissionFactsAuthorityModuleId(sessionId: String): String? =
+        runOnCoordinatorSync {
+            sessions[sessionId]?.floorAdmissionFactsAuthorityModuleId
+        }
+
+    internal fun testSimulateLocalMembershipBootstrapDrift(sessionId: String): Boolean =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+            session.authorityRosterConfirmedAtEpochByModule.clear()
+            session.membershipAuthoritySnapshotWatermarkModuleId = null
+            session.membershipAuthoritySnapshotWatermarkMaxEpoch = 0L
+            session.localAdmissionAuthorityUnconfirmed = true
+            true
+        }
+
+    internal fun testEnsureMemberPendingAdmission(sessionId: String, moduleId: String): String? =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync null
+            GroupFloorAdmissionSupport.ensurePendingAdmission(session, moduleId)?.value
+        }
+
+    internal fun testPendingAdmissionId(sessionId: String, moduleId: String): String? =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync null
+            GroupFloorAdmissionSupport.pendingAdmissionId(session, moduleId)?.value
+        }
+
+    internal fun testResetGroupFloorEpochForDesk(sessionId: String): Boolean =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+            val snap = session.floor.snapshot()
+            session.floor.restore(
+                FloorSnapshot(owner = snap.owner, epoch = 0L, version = snap.version),
+            )
+            true
+        }
+
+    internal fun testSeedMembershipAuthorityConfirmation(
+        sessionId: String,
+        authorityModuleId: String,
+        rosterEpoch: Long,
+        confirmedModuleIds: List<String>,
+    ): Boolean = runOnCoordinatorSync {
+        val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+        session.membershipAuthoritySnapshotWatermarkModuleId = authorityModuleId
+        session.membershipAuthoritySnapshotWatermarkMaxEpoch = rosterEpoch
+        session.authorityRosterConfirmedAtEpochByModule.clear()
+        confirmedModuleIds.forEach { session.authorityRosterConfirmedAtEpochByModule[it] = rosterEpoch }
+        session.rosterEpoch = rosterEpoch
+        session.localAdmissionAuthorityUnconfirmed = false
+        true
+    }
+
+    internal fun testEnsureHostSelfActive(sessionId: String): Boolean =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+            GroupFloorAdmissionSupport.ensureHostSelfActive(session, localModuleId.value)
+            true
         }
 
     internal fun testClearMemberAdmissionFact(sessionId: String, moduleId: String): Boolean =
@@ -12677,11 +12772,28 @@ class TalkbackCoordinator(
                 log("[${session.traceId}] Conference terminated remotely reason=MEETING_ENDED")
                 return
             }
+            val preserveGroupBusyReject =
+                session.type == SessionType.GROUP &&
+                    isBusyRejectPayload(signal.payload) &&
+                    shouldPreserveMembershipOnGroupBusyReject(session, rejectorModuleId)
             parseBusyCanonical(signal.payload)?.let { canonical ->
-                tryYieldToCanonicalGroupFromBusy(signal.sessionId, canonical)
+                val skipCanonicalBusySideEffects =
+                    preserveGroupBusyReject && isSameCanonicalGroupSession(session, canonical)
+                if (!skipCanonicalBusySideEffects) {
+                    tryYieldToCanonicalGroupFromBusy(signal.sessionId, canonical)
+                }
             }
-            reDialByRemoteModule.remove(rejectorModuleId)
+            if (!preserveGroupBusyReject) {
+                reDialByRemoteModule.remove(rejectorModuleId)
+            }
             if (signal.payload == "DECLINED" || signal.payload == "EXPIRED" || isBusyRejectPayload(signal.payload)) {
+                if (preserveGroupBusyReject) {
+                    log(
+                        "[${session.traceId}] Ignoring BUSY from established group member $rejectorModuleId " +
+                            "(INV-MEM-001: invite rejection does not imply departure)"
+                    )
+                    return
+                }
                 val inviteState = when (signal.payload) {
                     "DECLINED" -> InviteState.DECLINED
                     "EXPIRED" -> InviteState.EXPIRED
@@ -18029,6 +18141,15 @@ class TalkbackCoordinator(
             return true
         }
         if (session.type == SessionType.GROUP) {
+            if (isBusyRejectPayload(signalPayload) &&
+                shouldPreserveMembershipOnGroupBusyReject(session, moduleId)
+            ) {
+                log(
+                    "[${session.traceId}] Ignoring BUSY from established group member $moduleId " +
+                        "(INV-MEM-001: invite rejection does not imply departure)"
+                )
+                return false
+            }
             val wasPending = session.pendingInviteeEndpoints.remove(moduleId) != null
             val wasCanonical = session.groupMembers.any { it.moduleId.value == moduleId }
             if (wasPending && !wasCanonical) {
@@ -20111,6 +20232,7 @@ class TalkbackCoordinator(
         session.suspectSinceMsByModule.remove(moduleId)
         releaseMeshPeer(session, moduleId)
         session.participants.remove(moduleId)
+        GroupMembershipSupport.clearAuthorityRosterConfirmation(session, moduleId)
         if (session.remote?.moduleId?.value == moduleId) {
             val nextRemote = session.groupMembers.firstOrNull { it.moduleId != localModuleId }
             session.remote = nextRemote
@@ -20294,6 +20416,60 @@ class TalkbackCoordinator(
         log("${sessionTag(session)} Member $moduleId marked SUSPECT (failover)")
     }
 
+    private fun localNeedsMembershipBootstrapCorrection(
+        session: TalkbackSession,
+        membershipAuthorityId: String?,
+    ): Boolean {
+        if (session.type != SessionType.GROUP || !session.accepted) return false
+        if (membershipAuthorityId != null && membershipAuthorityId != localModuleId.value) {
+            return false
+        }
+        if (GroupMembershipSupport.hasRemoteAuthorityRosterConfirmation(session)) return false
+        val wmId = session.membershipAuthoritySnapshotWatermarkModuleId
+        val wmMax = session.membershipAuthoritySnapshotWatermarkMaxEpoch
+        if (wmId == localModuleId.value && wmMax > 0L) return false
+        return session.localAdmissionAuthorityUnconfirmed ||
+            session.groupMembers.any { it.moduleId != localModuleId }
+    }
+
+    private fun senderQualifiesForMembershipBootstrapSnapshot(
+        session: TalkbackSession,
+        senderId: String,
+        memberModuleIds: Collection<String>,
+    ): Boolean {
+        if (senderId == localModuleId.value) return false
+        if (senderId !in memberModuleIds) return false
+        val rosterForElection =
+            memberModuleIds
+                .filter { it != localModuleId.value || !session.localAdmissionAuthorityUnconfirmed }
+                .map { ModuleId(it) }
+        if (rosterForElection.isEmpty()) return false
+        return resolveBootstrapPrimary(rosterForElection, session.channelId)?.value == senderId
+    }
+
+    private fun allowsBootstrapMembershipSnapshotAuthority(
+        session: TalkbackSession,
+        senderId: String,
+        members: List<EndpointAddress>,
+        payload: GroupSessionPayload,
+        membershipAuthorityId: String?,
+        rosterEpoch: Long,
+    ): Boolean {
+        if (!localNeedsMembershipBootstrapCorrection(session, membershipAuthorityId)) return false
+        if (session.floor.epoch() != 0L) return false
+        val localIsStaleAnchor =
+            membershipAuthorityId == localModuleId.value ||
+                GroupFloorController.isFloorAuthority(session, localModuleId.value)
+        if (!localIsStaleAnchor) return false
+        if (payload.floorAuthorityModuleId != senderId) return false
+        if (rosterEpoch <= session.rosterEpoch) return false
+        return senderQualifiesForMembershipBootstrapSnapshot(
+            session,
+            senderId,
+            members.map { it.moduleId.value },
+        )
+    }
+
     private fun maybeRequestGroupResyncFromHello(payload: HelloPayload) {
         val channelId = payload.channelId ?: return
         if (payload.rosterEpoch <= 0L) return
@@ -20306,15 +20482,18 @@ class TalkbackCoordinator(
         ) {
             return
         }
+        val membershipAuthorityId = resolveMembershipAuthorityId(session)
         val authorityId = resolveAdmissionRecoveryAuthorityId(session)
-            ?: resolveMembershipAuthorityId(session)
+            ?: membershipAuthorityId
             ?: return
-        val staleSelfClaim = session.floor.epoch() == 0L &&
-            GroupFloorController.isFloorAuthority(session, localModuleId.value) &&
-            payload.rosterEpoch > session.rosterEpoch
+        val bootstrapResync =
+            localNeedsMembershipBootstrapCorrection(session, membershipAuthorityId) &&
+                payload.moduleId != localModuleId.value &&
+                payload.rosterEpoch > session.rosterEpoch &&
+                session.groupMembers.any { it.moduleId.value == payload.moduleId }
         val resyncTarget = when {
             payload.moduleId == authorityId -> authorityId
-            staleSelfClaim -> payload.moduleId
+            bootstrapResync -> payload.moduleId
             else -> return
         }
         val peer = resolvePeerForModule(resyncTarget) ?: return
@@ -21302,20 +21481,94 @@ class TalkbackCoordinator(
             }
         val admissionAuthorityId =
             if (session.type == SessionType.GROUP) resolveGroupAdmissionAuthorityId(session) else null
-        val staleSelfClaim = session.type == SessionType.GROUP &&
-            session.accepted &&
-            session.floor.epoch() == 0L &&
-            GroupFloorController.isFloorAuthority(session, localModuleId.value) &&
-            snapshot.rosterEpoch > session.rosterEpoch &&
-            payload.floorAuthorityModuleId == caller.moduleId.value
         val senderId = caller.moduleId.value
-        val authorityId = when {
-            staleSelfClaim -> senderId
+        val bootstrapSnapshotAuthority =
             session.type == SessionType.GROUP &&
-                !admissionAuthorityId.isNullOrBlank() &&
-                senderId == admissionAuthorityId -> senderId
-            else -> membershipAuthorityId
+                allowsBootstrapMembershipSnapshotAuthority(
+                    session,
+                    senderId,
+                    members,
+                    payload,
+                    membershipAuthorityId,
+                    snapshot.rosterEpoch,
+                )
+        val rosterAuthorityId =
+            if (bootstrapSnapshotAuthority) senderId else membershipAuthorityId
+        if (session.type == SessionType.GROUP &&
+            rosterAuthorityId != null &&
+            senderId != rosterAuthorityId
+        ) {
+            if (snapshot.floorAdmissionFactsByModuleId.isNotEmpty()) {
+                val admissionFactsAuthorityId =
+                    admissionAuthorityId?.takeIf { it.isNotBlank() } ?: senderId
+                val cycleCheck =
+                    GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
+                        session,
+                        snapshot.floorAdmissionFactsByModuleId,
+                        snapshot.rosterEpoch,
+                        incomingAuthorityModuleId = admissionFactsAuthorityId,
+                    )
+                if (!cycleCheck.compatible) {
+                    GroupFloorAdmissionDiag.logFactConflict(
+                        session,
+                        fromModuleId = senderId,
+                        membershipAuthorityModuleId = rosterAuthorityId,
+                        floorAuthorityModuleId = session.floorAuthorityModuleId?.value,
+                        factsAuthorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
+                        snapshotRosterEpoch = snapshot.rosterEpoch,
+                        check = cycleCheck,
+                    )
+                    log(
+                        "${sessionTag(session)} membershipSnapshotRejected " +
+                            "reason=ADMISSION_CYCLE_CONFLICT remoteEpoch=${snapshot.rosterEpoch} " +
+                            "from=$senderId"
+                    )
+                    return true
+                }
+            }
+            rememberSignalPeer(caller.moduleId.value, fromPeer)
+            session.remotePeersByModule[caller.moduleId.value] = fromPeer
+            val factsAuthorityId = admissionFactsSenderAuthorityId(
+                senderId,
+                admissionAuthorityId,
+                membershipAuthorityId,
+            )
+            val pruneFacts = snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
+            if (factsAuthorityId != null &&
+                GroupFloorAdmissionSupport.admissionFactsApplyNeeded(
+                    session,
+                    snapshot.floorAdmissionFactsByModuleId,
+                    snapshot.rosterEpoch,
+                    factsAuthorityId,
+                    pruneToFactKeys = pruneFacts,
+                )
+            ) {
+                val factsResult =
+                    applyFloorAdmissionFactsFromSnapshot(
+                        session,
+                        snapshot,
+                        factsAuthorityId,
+                        senderId,
+                        pruneToFactKeys = pruneFacts,
+                    )
+                afterAdmissionFactsApplied(session, factsResult)
+                if (factsResult.applied) {
+                    log(
+                        "${sessionTag(session)} floorAdmissionFactsApplied " +
+                            "rosterEpoch=${snapshot.rosterEpoch} from=$senderId " +
+                            "rosterIgnored=NON_MEMBERSHIP_AUTHORITY"
+                    )
+                }
+            }
+            log(
+                "${sessionTag(session)} snapshotIgnored " +
+                    "reason=NON_MEMBERSHIP_AUTHORITY from=$senderId " +
+                    "membershipAuthority=$rosterAuthorityId " +
+                    "remoteEpoch=${snapshot.rosterEpoch} localEpoch=${session.rosterEpoch}"
+            )
+            return true
         }
+        val authorityId = rosterAuthorityId
         if (authorityId == null) {
             log(
                 "WARN ${sessionTag(session)} snapshotIgnored notAuthority " +
@@ -21325,12 +21578,18 @@ class TalkbackCoordinator(
             return true
         }
         if (session.type == SessionType.GROUP && snapshot.floorAdmissionFactsByModuleId.isNotEmpty()) {
+            val factsAuthorityForPrecheck =
+                admissionFactsSenderAuthorityId(
+                    senderId,
+                    admissionAuthorityId,
+                    rosterAuthorityId,
+                ) ?: authorityId
             val cycleCheck =
                 GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
                     session,
                     snapshot.floorAdmissionFactsByModuleId,
                     snapshot.rosterEpoch,
-                    incomingAuthorityModuleId = authorityId,
+                    incomingAuthorityModuleId = factsAuthorityForPrecheck,
                 )
             if (!cycleCheck.compatible) {
                 GroupFloorAdmissionDiag.logFactConflict(
@@ -21422,22 +21681,34 @@ class TalkbackCoordinator(
                             "membership_snapshot",
                         )
                     }
-                    if (!forceAlign) {
-                        val factsAuthorityId = admissionFactsSenderAuthorityId(
-                            caller.moduleId.value,
-                            admissionAuthorityId,
-                            membershipAuthorityId,
+                    val pruneFacts = snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
+                    val factsAuthorityId = admissionFactsSenderAuthorityId(
+                        caller.moduleId.value,
+                        admissionAuthorityId,
+                        membershipAuthorityId,
+                    )
+                    val factsAuthorityChanging =
+                        factsAuthorityId != null &&
+                            session.floorAdmissionFactsAuthorityModuleId != null &&
+                            session.floorAdmissionFactsAuthorityModuleId != factsAuthorityId
+                    val skipFactsBecauseForceAlign = forceAlign && !factsAuthorityChanging
+                    if (!skipFactsBecauseForceAlign && factsAuthorityId != null &&
+                        GroupFloorAdmissionSupport.admissionFactsApplyNeeded(
+                            session,
+                            snapshot.floorAdmissionFactsByModuleId,
+                            snapshot.rosterEpoch,
+                            factsAuthorityId,
+                            pruneToFactKeys = pruneFacts,
                         )
-                        if (factsAuthorityId != null) {
-                            val factsResult = applyFloorAdmissionFactsFromSnapshot(
-                                session,
-                                snapshot,
-                                factsAuthorityId,
-                                caller.moduleId.value,
-                                pruneToFactKeys = snapshot.floorAdmissionFactsByModuleId.isNotEmpty(),
-                            )
-                            afterAdmissionFactsApplied(session, factsResult)
-                        }
+                    ) {
+                        val factsResult = applyFloorAdmissionFactsFromSnapshot(
+                            session,
+                            snapshot,
+                            factsAuthorityId,
+                            caller.moduleId.value,
+                            pruneToFactKeys = pruneFacts,
+                        )
+                        afterAdmissionFactsApplied(session, factsResult)
                     }
                     touchConvergenceAnchor(session)
                     val deferMeshCompletion = PairwiseMeshAdmissionSupport
@@ -21472,14 +21743,16 @@ class TalkbackCoordinator(
                     admissionAuthorityId,
                     membershipAuthorityId,
                 )
+                val pruneFactsStale = snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
                 if (session.type == SessionType.GROUP &&
                     !staleRegression &&
                     factsAuthorityId != null &&
-                    GroupFloorAdmissionSupport.admissionFactsChanged(
+                    GroupFloorAdmissionSupport.admissionFactsApplyNeeded(
                         session,
                         snapshot.floorAdmissionFactsByModuleId,
                         snapshot.rosterEpoch,
-                        incomingAuthorityModuleId = authorityId,
+                        factsAuthorityId,
+                        pruneToFactKeys = pruneFactsStale,
                     )
                 ) {
                     val factsResult =
@@ -21488,7 +21761,7 @@ class TalkbackCoordinator(
                             snapshot,
                             factsAuthorityId,
                             caller.moduleId.value,
-                            pruneToFactKeys = snapshot.floorAdmissionFactsByModuleId.isNotEmpty(),
+                            pruneToFactKeys = pruneFactsStale,
                         )
                     afterAdmissionFactsApplied(session, factsResult)
                     if (factsResult.applied) {
@@ -23214,11 +23487,21 @@ class TalkbackCoordinator(
                 sessions.values
                     .filter { it.type == SessionType.GROUP && it.accepted }
                     .forEach { session ->
+                        val isCanonicalPeer =
+                            remoteModuleId != localModuleId.value &&
+                                GroupMembershipSupport.canonicalMemberModuleIds(session)
+                                    .any { it.value == remoteModuleId }
                         if (remoteModuleId in session.memberModules.map { it.value } ||
                             remoteModuleId in session.groupMembers.map { it.moduleId.value }
                         ) {
                             GroupMembershipSupport.markOnline(session, remoteModuleId)
                             reconcileGroupMembership(session, "ice_connected_$remoteModuleId")
+                        }
+                        if (isCanonicalPeer && qosMonitor.isGroupConnected(remoteModuleId) &&
+                            !isGroupPeerMediaConnected(remoteModuleId)
+                        ) {
+                            completeGroupMesh(session)
+                            scheduleGroupMeshRetries(session.id)
                         }
                         tryFlushPendingTransmit(session)
                         onGroupConvergenceBoundary(session)
@@ -23477,6 +23760,14 @@ class TalkbackCoordinator(
             return false
         }
         return remoteIds.all { isGroupPeerMediaConnected(it) }
+    }
+
+    /** At least one required GROUP peer can carry uplink; distinct from [isSessionTransmitReady] (all). */
+    private fun hasAnyGroupTransmitPath(session: TalkbackSession): Boolean {
+        if (session.type != SessionType.GROUP || !session.accepted) return false
+        val remoteIds = transmitPeerIdsForSession(session)
+        if (remoteIds.isEmpty()) return false
+        return remoteIds.any { isGroupPeerMediaConnected(it) }
     }
 
     private fun beginTransmitIfReady(session: TalkbackSession) {
@@ -24344,11 +24635,15 @@ class TalkbackCoordinator(
             handleAnchorFailover(session, remoteModuleId)
             return
         }
-        if (session.type == SessionType.GROUP && remoteModuleIds(session).size > 1) {
+        if (session.type == SessionType.GROUP && shouldRetainGroupSessionOnPeerMediaLoss(session)) {
             log("[${session.traceId}] Group media link lost for $remoteModuleId, marking SUSPECT")
             GroupMembershipSupport.markSuspect(session, remoteModuleId, System.currentTimeMillis())
             releasePeerMediaOnly(session, remoteModuleId, resetQos = false)
             scheduleReconcile("ice_lost_$remoteModuleId")
+            if (!isSessionTransmitReady(session)) {
+                scheduleGroupMeshRetries(session.id)
+            }
+            maybeAbortLocalSpeakWhenTransmitPathLost(session, "group_peer_suspect")
             updateSessionReceivePlayback(session, "group_peer_suspect")
             return
         }
@@ -25632,7 +25927,10 @@ class TalkbackCoordinator(
                     primaryHere || (peer in session.memberModules &&
                         peer.value !in session.remotePeersByModule &&
                         !edgeLinkOwnsNegotiation(session, peer.value) &&
-                        meshIceStateForSession(session, peer.value) in setOf("DISCONNECTED", "FAILED"))
+                        (
+                            meshIceStateForSession(session, peer.value) in setOf("DISCONNECTED", "FAILED") ||
+                                !isGroupPeerMediaConnected(peer.value)
+                            ))
                 }
                 .filter { isGroupMemberReconnectEligible(session, it.value) }
                 .mapNotNull { endpointForDialableModule(it) }
@@ -26457,6 +26755,78 @@ class TalkbackCoordinator(
      * INV-MEM-001: rejoin / duplicate invite BUSY must not remove established roster membership.
      * Uses membership plane only — MUST NOT read recovery obligation or edge facts.
      */
+    /**
+     * INV-MEM-001 (GROUP): rejoin / duplicate invite BUSY must not remove established roster membership.
+     */
+    private fun shouldPreserveMembershipOnGroupBusyReject(
+        session: TalkbackSession,
+        moduleId: String,
+    ): Boolean {
+        if (session.type != SessionType.GROUP) return false
+        return GroupMembershipSupport.isEstablishedGroupMember(session, moduleId)
+    }
+
+    /**
+     * Accepted GROUP still has other formal members on the canonical roster; media map shrink must not hang up.
+     */
+    private fun shouldRetainGroupSessionOnPeerMediaLoss(session: TalkbackSession): Boolean {
+        if (session.type != SessionType.GROUP || !session.accepted) return false
+        val canonicalOthers = GroupMembershipSupport.canonicalMemberModuleIds(session)
+            .count { it != localModuleId }
+        return canonicalOthers > 0
+    }
+
+    private fun isSameCanonicalGroupSession(
+        session: TalkbackSession,
+        canonical: GroupSessionPayload,
+    ): Boolean {
+        if (session.type != SessionType.GROUP) return false
+        val channelId = canonical.channelId
+        if (channelId.isBlank() || session.channelId != channelId) return false
+        return session.id == GroupRoomId.forChannel(channelId)
+    }
+
+    /**
+     * When no transmit path remains, end the current speak attempt without tearing down session identity.
+     */
+    private fun maybeAbortLocalSpeakWhenTransmitPathLost(session: TalkbackSession, trigger: String) {
+        if (!session.type.usesFloorControl()) return
+        if (session.type == SessionType.GROUP) {
+            if (hasAnyGroupTransmitPath(session)) return
+        } else if (isSessionTransmitReady(session)) {
+            return
+        }
+        session.pendingTransmit = false
+        stopSessionCapture(session)
+        when (session.ptt.state) {
+            PttState.TALK -> {
+                acquireReleaseWatchdog.onFloorLost(session.id)
+                moduleMixer.setActiveCapture(null)
+                releaseLocalFloorIfHeld(session)?.let { broadcastFloorRelease(session, it) }
+                session.ptt.onEvent(PttEvent.Release)
+                syncProgramRelay(session)
+                log(
+                    "${sessionTag(session)} GROUP_UPLINK_LOST_ABORT_TALK trigger=$trigger " +
+                        "ptt=${session.ptt.state}"
+                )
+            }
+            PttState.REQUEST_FLOOR -> {
+                val requestVersion = session.floorOwner.pendingRequest()?.requestVersion
+                session.floorOwner.invalidatePendingRequest()
+                if (requestVersion != null) {
+                    dispatchFloorRequestCancel(session, requestVersion)
+                }
+                session.ptt.onEvent(PttEvent.Rejected)
+                moduleMixer.setActiveCapture(null)
+                log(
+                    "${sessionTag(session)} GROUP_UPLINK_LOST_ABORT_REQUEST trigger=$trigger " +
+                        "ptt=${session.ptt.state}"
+                )
+            }
+            else -> Unit
+        }
+    }
+
     private fun shouldPreserveMembershipOnConferenceBusyReject(
         session: TalkbackSession,
         moduleId: String

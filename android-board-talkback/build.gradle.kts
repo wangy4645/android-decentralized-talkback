@@ -467,6 +467,15 @@ android {
                     "com/talkback/core/session/ConferencePresenceAnchorViaAnchorTest.kt",
                     "com/talkback/core/session/ConferencePerEdgeMediaFactPFixturesTest.kt",
                 ),
+            "groupWifiRecoveryR1R2DeskOnly" to
+                listOf(
+                    "com/talkback/app/GroupInvMem001GroupBusyRejectTest.kt",
+                    "com/talkback/app/GroupMediaLinkLossSessionRetentionTest.kt",
+                    "com/talkback/core/session/GroupMembershipSupportTest.kt",
+                    "com/talkback/app/TestTalkbackNode.kt",
+                    "com/talkback/core/discovery/FixedDiscoveryService.kt",
+                    "com/talkback/core/signaling/InMemorySignalingHub.kt",
+                ),
             "edgeLinkDeskOnly" to
                 listOf(
                     "com/talkback/core/session/edge/**",

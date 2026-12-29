@@ -463,8 +463,22 @@ object GroupFloorAdmissionSupport {
         }
     }
 
-    private fun admissionFactsEpochFloor(session: TalkbackSession, snapshotRosterEpoch: Long): Boolean {
+    private fun admissionFactsAuthorityWouldChange(
+        session: TalkbackSession,
+        incomingAuthorityModuleId: String?,
+    ): Boolean {
+        if (incomingAuthorityModuleId.isNullOrBlank()) return false
+        val incumbent = session.floorAdmissionFactsAuthorityModuleId ?: return false
+        return incumbent != incomingAuthorityModuleId
+    }
+
+    private fun admissionFactsEpochFloor(
+        session: TalkbackSession,
+        snapshotRosterEpoch: Long,
+        incomingAuthorityModuleId: String? = null,
+    ): Boolean {
         if (session.type != SessionType.GROUP) return true
+        if (admissionFactsAuthorityWouldChange(session, incomingAuthorityModuleId)) return true
         return snapshotRosterEpoch >= session.floorAdmissionFactsEpochWatermark
     }
 
@@ -624,6 +638,7 @@ object GroupFloorAdmissionSupport {
             }
             if (record == null &&
                 watermark > 0L &&
+                !forwardEpoch &&
                 session.groupMembers.any { it.moduleId.value == moduleId } &&
                 snapshotRosterEpoch < watermark
             ) {
@@ -672,7 +687,7 @@ object GroupFloorAdmissionSupport {
         if (senderModuleId != authorityModuleId) {
             return AdmissionFactsApplyResult(applied = false)
         }
-        if (!admissionFactsEpochFloor(session, snapshotRosterEpoch)) {
+        if (!admissionFactsEpochFloor(session, snapshotRosterEpoch, authorityModuleId)) {
             return AdmissionFactsApplyResult(applied = false, rejectedStaleEpoch = true)
         }
         if (session.type == SessionType.GROUP && snapshotRosterEpoch < session.rosterEpoch) {
@@ -736,20 +751,20 @@ object GroupFloorAdmissionSupport {
             val factKeys = facts.keys
             session.memberFloorAdmissionByModule.keys.toList().forEach { moduleId ->
                 if (moduleId == localModuleId) return@forEach
-                if (moduleId !in factKeys) {
-                    val removed = session.memberFloorAdmissionByModule.remove(moduleId)
-                    if (removed != null) {
-                        GroupFloorAdmissionDiag.logFactWrite(
-                            session,
-                            moduleId,
-                            removed.activeId ?: removed.pendingId,
-                            null,
-                            source = "MEMBERSHIP_SNAPSHOT_PRUNE",
-                            authorityModuleId = authorityModuleId,
-                        )
-                    }
-                    applied = true
-                }
+                if (moduleId in factKeys) return@forEach
+                val record = session.memberFloorAdmissionByModule[moduleId] ?: return@forEach
+                if (record.pendingId != null) return@forEach
+                if (record.activeId == null) return@forEach
+                session.memberFloorAdmissionByModule.remove(moduleId)
+                GroupFloorAdmissionDiag.logFactWrite(
+                    session,
+                    moduleId,
+                    record.activeId,
+                    null,
+                    source = "MEMBERSHIP_SNAPSHOT_PRUNE",
+                    authorityModuleId = authorityModuleId,
+                )
+                applied = true
             }
         }
         if (applied) {
@@ -759,12 +774,30 @@ object GroupFloorAdmissionSupport {
         return AdmissionFactsApplyResult(applied = applied)
     }
 
-    fun admissionFactsChanged(
+    fun remoteAdmissionFactsWouldBePruned(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        pruneToFactKeys: Boolean,
+    ): Boolean {
+        if (!pruneToFactKeys || facts.isEmpty()) return false
+        val localModuleId = session.local.moduleId.value
+        session.memberFloorAdmissionByModule.forEach { (moduleId, record) ->
+            if (moduleId == localModuleId) return@forEach
+            if (moduleId in facts.keys) return@forEach
+            if (record.pendingId != null) return@forEach
+            if (record.activeId != null) return true
+        }
+        return false
+    }
+
+    fun admissionFactsApplyNeeded(
         session: TalkbackSession,
         facts: Map<String, String>,
         snapshotRosterEpoch: Long,
-        incomingAuthorityModuleId: String? = null,
+        incomingAuthorityModuleId: String?,
+        pruneToFactKeys: Boolean,
     ): Boolean {
+        if (facts.isEmpty()) return false
         if (!admissionFactsCompatibleWithCurrentCycle(
                 session,
                 facts,
@@ -774,19 +807,33 @@ object GroupFloorAdmissionSupport {
         ) {
             return false
         }
-        if (!admissionFactsEpochFloor(session, snapshotRosterEpoch)) {
+        if (!admissionFactsEpochFloor(session, snapshotRosterEpoch, incomingAuthorityModuleId)) {
             return false
         }
         if (session.type == SessionType.GROUP && snapshotRosterEpoch < session.rosterEpoch) {
             return false
         }
-        if (facts.isEmpty()) return false
         facts.forEach { (moduleId, rawId) ->
             val id = FloorAdmissionId.parse(rawId) ?: return@forEach
             if (activeAdmissionId(session, moduleId) != id) return true
         }
-        return false
+        return remoteAdmissionFactsWouldBePruned(session, facts, pruneToFactKeys)
     }
+
+    fun admissionFactsChanged(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        snapshotRosterEpoch: Long,
+        incomingAuthorityModuleId: String? = null,
+        pruneToFactKeys: Boolean = false,
+    ): Boolean =
+        admissionFactsApplyNeeded(
+            session,
+            facts,
+            snapshotRosterEpoch,
+            incomingAuthorityModuleId,
+            pruneToFactKeys,
+        )
 
     fun scheduleNextResyncAttempt(session: TalkbackSession, nowMs: Long) {
         session.lastFloorAdmissionResyncAttemptMs = nowMs

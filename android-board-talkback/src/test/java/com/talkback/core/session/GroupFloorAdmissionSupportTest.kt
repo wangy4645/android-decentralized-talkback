@@ -309,6 +309,25 @@ class GroupFloorAdmissionSupportTest {
     }
 
     @Test
+    fun admissionFactsApplyNeeded_detectsRemoteActivePrune() {
+        val session = groupSession()
+        session.floorAdmissionFactsAuthorityModuleId = "M01"
+        session.floorAdmissionFactsEpochWatermark = 6L
+        val id = FloorAdmissionId.generate()
+        GroupFloorAdmissionSupport.activateMemberAdmission(session, "M04", id)
+        val facts = mapOf("M03" to FloorAdmissionId.generate().value)
+        assertTrue(
+            GroupFloorAdmissionSupport.admissionFactsApplyNeeded(
+                session,
+                facts,
+                7L,
+                "M01",
+                pruneToFactKeys = true,
+            ),
+        )
+    }
+
+    @Test
     fun revoke_clearsMemberState() {
         val session = groupSession()
         val id = GroupFloorAdmissionSupport.ensurePendingAdmission(session, "M03")!!

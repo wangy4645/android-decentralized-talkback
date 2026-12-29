@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.talkback.core.session.InviteState
 
 class GroupMembershipSupportTest {
 
@@ -53,6 +54,117 @@ class GroupMembershipSupportTest {
         assertFalse(GroupMembershipSupport.canonicalMemberModuleIds(s).any { it.value == "M01" })
         val active = GroupMembershipSupport.activeMemberModuleIds(s) { "CONNECTED" }
         assertFalse(active.any { it.value == "M01" })
+    }
+
+    @Test
+    fun w03_pendingModuleId_notEstablishedGroupMember() {
+        val s = session("M01", "M02")
+        s.pendingInviteeEndpoints["M03"] = EndpointAddress(ModuleId("M03"), EndpointId("E01"))
+        assertFalse(GroupMembershipSupport.isEstablishedGroupMember(s, "M03"))
+    }
+
+    @Test
+    fun w03b_bootstrapPrefillInviting_notEstablished() {
+        val s = session("M01", "M02")
+        s.participants.getOrPut("M02") { ParticipantState(ModuleId("M02")) }.invite = InviteState.INVITING
+        assertFalse(GroupMembershipSupport.isEstablishedGroupMember(s, "M02"))
+    }
+
+    @Test
+    fun w06_authoritySnapshotConfirmed_establishedWithoutMeshOrAdmission() {
+        val s = session("M01", "M02", "M03")
+        s.rosterEpoch = 5L
+        GroupMembershipSupport.recordAuthorityRosterConfirmation(s, 5L, listOf("M01", "M02", "M03"))
+        assertTrue(GroupMembershipSupport.isEstablishedGroupMember(s, "M03"))
+        GroupMembershipSupport.markEvicted(s, "M03")
+        s.groupMembers = s.groupMembers.filter { it.moduleId.value != "M03" }
+        assertFalse(GroupMembershipSupport.isEstablishedGroupMember(s, "M03"))
+    }
+
+    @Test
+    fun w07_sameEpochDuplicateSnapshot_recordsAuthorityConfirmation() {
+        val s = session("M01", "M02", "M03", "M04")
+        val members = s.groupMembers
+        val result = GroupMembershipSupport.applyMembershipSnapshot(
+            s,
+            s.rosterEpoch,
+            0L,
+            members,
+            "M01",
+            "M01",
+        )
+        assertEquals(GroupMembershipSupport.MembershipSnapshotApplyResult.IGNORED_STALE, result)
+        assertTrue(GroupMembershipSupport.isAuthorityRosterConfirmedMember(s, "M03"))
+    }
+
+    @Test
+    fun w08_siblingEvict_preservesOtherMemberConfirmation() {
+        val s = session("M01", "M02", "M03", "M04")
+        s.rosterEpoch = 5L
+        GroupMembershipSupport.recordAuthorityRosterConfirmation(s, 5L, listOf("M01", "M02", "M03", "M04"))
+        GroupMembershipSupport.bumpRosterEpoch(s)
+        s.groupMembers = s.groupMembers.filter { it.moduleId.value != "M04" }
+        GroupMembershipSupport.clearAuthorityRosterConfirmation(s, "M04")
+        assertTrue(GroupMembershipSupport.isEstablishedGroupMember(s, "M03"))
+        assertFalse(GroupMembershipSupport.isEstablishedGroupMember(s, "M04"))
+    }
+
+    @Test
+    fun w09d_newMembershipAuthority_acceptsLowerEpochThanPriorAuthorityWatermark() {
+        val s = session("M01", "M02", "M03")
+        val m01Roster = s.groupMembers.toList()
+        GroupMembershipSupport.applyMembershipSnapshot(s, 6L, 0L, m01Roster, "M01", "M01")
+        val m03Roster =
+            m01Roster.filter { it.moduleId.value != "M01" } +
+                EndpointAddress(ModuleId("M04"), EndpointId("E01"))
+        val result = GroupMembershipSupport.applyMembershipSnapshot(
+            s,
+            2L,
+            0L,
+            m03Roster,
+            "M03",
+            "M03",
+        )
+        assertEquals(GroupMembershipSupport.MembershipSnapshotApplyResult.APPLIED, result)
+        assertEquals(2L, s.rosterEpoch)
+        assertEquals("M03", s.membershipAuthoritySnapshotWatermarkModuleId)
+        assertEquals(2L, s.membershipAuthoritySnapshotWatermarkMaxEpoch)
+    }
+
+    @Test
+    fun w09d_sameMembershipAuthority_rejectsLateLowerEpoch() {
+        val s = session("M01", "M02", "M03")
+        val roster = s.groupMembers.toList()
+        GroupMembershipSupport.applyMembershipSnapshot(s, 6L, 0L, roster, "M01", "M01")
+        val trimmed = roster.filter { it.moduleId.value != "M03" }
+        GroupMembershipSupport.applyMembershipSnapshot(s, 7L, 0L, trimmed, "M01", "M01")
+        val late = GroupMembershipSupport.applyMembershipSnapshot(s, 6L, 0L, roster, "M01", "M01")
+        assertEquals(GroupMembershipSupport.MembershipSnapshotApplyResult.IGNORED_STALE, late)
+    }
+
+    @Test
+    fun w09_lateAuthoritySnapshot_doesNotRestoreRemovedMember() {
+        val s = session("M01", "M02", "M03")
+        val three = s.groupMembers
+        GroupMembershipSupport.applyMembershipSnapshot(s, 5L, 0L, three, "M01", "M01")
+        val two = three.filter { it.moduleId.value != "M03" }
+        GroupMembershipSupport.applyMembershipSnapshot(s, 6L, 0L, two, "M01", "M01")
+        assertFalse(s.groupMembers.any { it.moduleId.value == "M03" })
+        val late = GroupMembershipSupport.applyMembershipSnapshot(s, 5L, 0L, three, "M01", "M01")
+        assertEquals(GroupMembershipSupport.MembershipSnapshotApplyResult.IGNORED_STALE, late)
+        assertFalse(s.groupMembers.any { it.moduleId.value == "M03" })
+        assertFalse(GroupMembershipSupport.isAuthorityRosterConfirmedMember(s, "M03"))
+    }
+
+    @Test
+    fun w01_w02_establishedCanonicalMember_recognizedExcludingEvicted() {
+        val s = session("M01", "M02", "M03")
+        s.meshCompletedModules.add("M03")
+        assertTrue(GroupMembershipSupport.isEstablishedGroupMember(s, "M03"))
+        assertFalse(GroupMembershipSupport.isEstablishedGroupMember(s, "M02"))
+        GroupMembershipSupport.markEvicted(s, "M01")
+        s.groupMembers = s.groupMembers.filter { it.moduleId.value != "M01" }
+        assertFalse(GroupMembershipSupport.isEstablishedGroupMember(s, "M01"))
     }
 
     @Test

@@ -734,6 +734,12 @@ class TalkbackRuntime(
     internal fun testHasGroupEngine(moduleId: String): Boolean =
         coordinator.testHasGroupEngine(moduleId)
 
+    internal fun testGroupMeshPcGeneration(moduleId: String): Long? =
+        coordinator.testGroupMeshPcGeneration(moduleId)
+
+    internal fun testMeshRepairSuppressedUntilMs(channelId: String): Long =
+        coordinator.testMeshRepairSuppressedUntilMs(channelId)
+
     internal fun testCreateGroupEngine(sessionId: String, moduleId: String): Boolean =
         runCatching { coordinator.testCreateGroupEngine(sessionId, moduleId) }.getOrDefault(false)
 
@@ -905,6 +911,13 @@ class TalkbackRuntime(
         )
     }
 
+    internal fun testInjectCallReject(
+        fromModuleId: String,
+        sessionId: String,
+        payload: String,
+        fromPeer: com.talkback.core.signaling.PeerTarget,
+    ): Boolean = coordinator.testInjectCallReject(fromModuleId, sessionId, payload, fromPeer)
+
     internal fun testInjectGroupInvite(
         callerModuleId: String,
         channelId: String,
@@ -974,6 +987,7 @@ class TalkbackRuntime(
         anchorEpoch: Long = 0L,
         sessionMode: com.talkback.core.model.MeshSessionMode =
             com.talkback.core.model.MeshSessionMode.GROUP,
+        reviewFacts: Map<String, String> = emptyMap(),
     ): Boolean = coordinator.testInjectMembershipSnapshotInvite(
         callerModuleId,
         channelId,
@@ -983,7 +997,42 @@ class TalkbackRuntime(
         rosterEpoch,
         anchorEpoch,
         sessionMode,
+        reviewFacts,
     )
+
+    internal fun testFloorAdmissionFactsEpochWatermark(sessionId: String): Long? =
+        coordinator.testFloorAdmissionFactsEpochWatermark(sessionId)
+
+    internal fun testFloorAdmissionFactsAuthorityModuleId(sessionId: String): String? =
+        coordinator.testFloorAdmissionFactsAuthorityModuleId(sessionId)
+
+    internal fun testSimulateLocalMembershipBootstrapDrift(sessionId: String): Boolean =
+        coordinator.testSimulateLocalMembershipBootstrapDrift(sessionId)
+
+    internal fun testEnsureMemberPendingAdmission(sessionId: String, moduleId: String): String? =
+        coordinator.testEnsureMemberPendingAdmission(sessionId, moduleId)
+
+    internal fun testPendingAdmissionId(sessionId: String, moduleId: String): String? =
+        coordinator.testPendingAdmissionId(sessionId, moduleId)
+
+    internal fun testResetGroupFloorEpochForDesk(sessionId: String): Boolean =
+        coordinator.testResetGroupFloorEpochForDesk(sessionId)
+
+    internal fun testSeedMembershipAuthorityConfirmation(
+        sessionId: String,
+        authorityModuleId: String,
+        rosterEpoch: Long,
+        confirmedModuleIds: List<String>,
+    ): Boolean =
+        coordinator.testSeedMembershipAuthorityConfirmation(
+            sessionId,
+            authorityModuleId,
+            rosterEpoch,
+            confirmedModuleIds,
+        )
+
+    internal fun testEnsureHostSelfActive(sessionId: String): Boolean =
+        coordinator.testEnsureHostSelfActive(sessionId)
 
     internal fun testPrepareConferenceMembershipSnapshotAuthorityDesk(
         channelId: String,
