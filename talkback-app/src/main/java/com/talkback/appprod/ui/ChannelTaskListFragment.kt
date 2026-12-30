@@ -102,7 +102,7 @@ class ChannelTaskListFragment : Fragment() {
         ChannelTaskPhase.CLOSED ->
             getString(R.string.task_row_closed, task.ackedCount, task.targetCount)
         ChannelTaskPhase.EXPIRED ->
-            getString(R.string.task_row_expired)
+            getString(R.string.task_row_expired_count, task.ackedCount, task.targetCount)
     }
 
     private fun showIssueDialog() {

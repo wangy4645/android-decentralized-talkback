@@ -584,6 +584,7 @@
     <string name="task_row_open">进行中 · %1$d / %2$d 已确认</string>
     <string name="task_row_closed">已结束 · %1$d / %2$d 已确认</string>
     <string name="task_row_expired">已过期 · 未确认</string>
+    <string name="task_row_expired_count">已过期 · %1$d / %2$d 已确认</string>
     <string name="task_status_confirmed">已确认</string>
     <string name="task_list_open">进行中  %1$s</string>
     <string name="task_list_closed">已完成  %1$s</string>

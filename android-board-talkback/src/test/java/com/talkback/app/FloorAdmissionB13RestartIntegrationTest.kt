@@ -114,15 +114,20 @@ class FloorAdmissionB13RestartIntegrationTest {
         val currentM03 = nodes[1].runtime.testActiveAdmissionId(newSid, "M03")
         assertTrue(currentM03 != null)
         assertNotEquals(firstM03, currentM03)
+        val rosterBefore = nodes[1].runtime.testRosterEpoch(newSid)
+        val floorBefore = nodes[1].runtime.testAuthorityBeliefModuleId(channel)
 
         oldSnapshot()
         Thread.sleep(200)
         nodes.forEach { it.runtime.reconcileGroupMeshSync(channel) }
 
         assertEquals(currentM03, nodes[1].runtime.testActiveAdmissionId(newSid, "M03"))
+        assertEquals(rosterBefore, nodes[1].runtime.testRosterEpoch(newSid))
+        assertEquals(floorBefore, nodes[1].runtime.testAuthorityBeliefModuleId(channel))
         assertTrue(
             nodes[1].hasLog {
-                it.contains("ADMISSION_CYCLE_CONFLICT")
+                it.contains("STALE_MEMBERSHIP_SNAPSHOT") ||
+                    it.contains("ADMISSION_CYCLE_CONFLICT")
             },
         )
     }

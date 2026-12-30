@@ -21579,36 +21579,31 @@ class TalkbackCoordinator(
             return true
         }
         var suppressAdmissionFactsOnRoster = false
-        if (session.type == SessionType.GROUP && snapshot.floorAdmissionFactsByModuleId.isNotEmpty()) {
-            val factsWriter = admissionFactsSenderAuthorityId(senderId, admissionAuthorityId)
-            when {
-                factsWriter == null -> suppressAdmissionFactsOnRoster = true
-                else -> {
-                    val cycleCheck =
-                        GroupFloorAdmissionSupport.checkAdmissionFactsCompatibleWithCurrentCycle(
-                            session,
-                            snapshot.floorAdmissionFactsByModuleId,
-                            snapshot.rosterEpoch,
-                            incomingAuthorityModuleId = factsWriter,
-                        )
-                    if (!cycleCheck.compatible) {
-                        GroupFloorAdmissionDiag.logFactConflict(
-                            session,
-                            fromModuleId = caller.moduleId.value,
-                            membershipAuthorityModuleId = authorityId,
-                            floorAuthorityModuleId = session.floorAuthorityModuleId?.value,
-                            factsAuthorityModuleId = session.floorAdmissionFactsAuthorityModuleId,
-                            snapshotRosterEpoch = snapshot.rosterEpoch,
-                            check = cycleCheck,
-                        )
-                        suppressAdmissionFactsOnRoster = true
-                        log(
-                            "${sessionTag(session)} floorAdmissionFactsIgnored " +
-                                "reason=ADMISSION_CYCLE_CONFLICT remoteEpoch=${snapshot.rosterEpoch} " +
-                                "from=${caller.moduleId.value} rosterApplyContinues=true"
-                        )
-                    }
+        var skipFloorAuthorityFromMembershipSnapshot = false
+        if (session.type == SessionType.GROUP) {
+            when (
+                GroupFloorAdmissionSupport.gateMembershipSnapshotRosterApply(
+                    session,
+                    snapshot.floorAdmissionFactsByModuleId,
+                    snapshot.rosterEpoch,
+                    senderId,
+                    admissionAuthorityId,
+                )
+            ) {
+                GroupFloorAdmissionSupport.MembershipSnapshotRosterGate.REJECT -> {
+                    log(
+                        "${sessionTag(session)} snapshotIgnored " +
+                            "reason=STALE_MEMBERSHIP_SNAPSHOT from=${caller.moduleId.value} " +
+                            "remoteEpoch=${snapshot.rosterEpoch} localEpoch=${session.rosterEpoch}"
+                    )
+                    return true
                 }
+                GroupFloorAdmissionSupport.MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS -> {
+                    suppressAdmissionFactsOnRoster = true
+                    skipFloorAuthorityFromMembershipSnapshot =
+                        snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
+                }
+                GroupFloorAdmissionSupport.MembershipSnapshotRosterGate.APPLY -> Unit
             }
         }
         rememberSignalPeer(caller.moduleId.value, fromPeer)
@@ -21674,14 +21669,16 @@ class TalkbackCoordinator(
                     )
                 }
                 if (session.type == SessionType.GROUP) {
-                    payload.floorAuthorityModuleId.takeIf { it.isNotBlank() }?.let { named ->
-                        adoptFloorAuthorityFromConfirmedMembership(
-                            session,
-                            named,
-                            snapshot.rosterEpoch,
-                            localEpochBefore,
-                            "membership_snapshot",
-                        )
+                    if (!skipFloorAuthorityFromMembershipSnapshot) {
+                        payload.floorAuthorityModuleId.takeIf { it.isNotBlank() }?.let { named ->
+                            adoptFloorAuthorityFromConfirmedMembership(
+                                session,
+                                named,
+                                snapshot.rosterEpoch,
+                                localEpochBefore,
+                                "membership_snapshot",
+                            )
+                        }
                     }
                     val pruneFacts = snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
                     val admissionAuthorityAfterRoster = resolveGroupAdmissionAuthorityId(session)

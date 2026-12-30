@@ -525,6 +525,7 @@
     <string name="task_row_open">Open · %1$d / %2$d confirmed</string>
     <string name="task_row_closed">Closed · %1$d / %2$d confirmed</string>
     <string name="task_row_expired">Expired · Not confirmed</string>
+    <string name="task_row_expired_count">Expired · %1$d / %2$d confirmed</string>
     <string name="task_status_confirmed">Confirmed</string>
     <string name="task_list_open">Ongoing  %1$s</string>
     <string name="task_list_closed">Finished  %1$s</string>

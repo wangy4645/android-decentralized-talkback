@@ -777,6 +777,65 @@ object GroupFloorAdmissionSupport {
         return AdmissionFactsApplyResult(applied = applied || factsWriterHandover)
     }
 
+    enum class MembershipSnapshotRosterGate {
+        /** Roster and facts may apply under normal writer rules. */
+        APPLY,
+        /** Apply roster only; facts must not mutate admission state. */
+        APPLY_ROSTER_SUPPRESS_FACTS,
+        /** Snapshot must not change roster, floor authority, or admission watermarks. */
+        REJECT,
+    }
+
+    /**
+     * Separates read-only cycle evidence from facts write authority.
+     * Call before [GroupMembershipSupport.applyMembershipSnapshot] and floor handover.
+     */
+    fun gateMembershipSnapshotRosterApply(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        snapshotRosterEpoch: Long,
+        senderModuleId: String,
+        admissionAuthorityId: String?,
+    ): MembershipSnapshotRosterGate {
+        if (session.type != SessionType.GROUP) return MembershipSnapshotRosterGate.APPLY
+        if (facts.isEmpty()) return MembershipSnapshotRosterGate.APPLY
+        val factsWriter =
+            admissionAuthorityId?.takeIf { it.isNotBlank() && senderModuleId == it }
+        val cycleIncoming = factsWriter ?: session.floorAdmissionFactsAuthorityModuleId
+        val cycle =
+            checkAdmissionFactsCompatibleWithCurrentCycle(
+                session,
+                facts,
+                snapshotRosterEpoch,
+                cycleIncoming,
+            )
+        if (!cycle.compatible) {
+            val type = cycle.conflict?.conflictType
+            val localBlocks =
+                (type == AdmissionFactConflictType.LOCAL_ID_MISMATCH ||
+                    type == AdmissionFactConflictType.INVALID_LOCAL_FACT) &&
+                    !cycle.authorityChanged
+            if (localBlocks) return MembershipSnapshotRosterGate.REJECT
+            if (factsWriter != null && !cycle.authorityChanged) {
+                return MembershipSnapshotRosterGate.REJECT
+            }
+            if (factsWriter == null) {
+                if (snapshotRosterEpoch < session.floorAdmissionFactsEpochWatermark) {
+                    return MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS
+                }
+                if (snapshotRosterEpoch > session.rosterEpoch) {
+                    return MembershipSnapshotRosterGate.REJECT
+                }
+                return MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS
+            }
+        }
+        return if (factsWriter == null) {
+            MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS
+        } else {
+            MembershipSnapshotRosterGate.APPLY
+        }
+    }
+
     fun remoteAdmissionFactsWouldBePruned(
         session: TalkbackSession,
         facts: Map<String, String>,
