@@ -12526,7 +12526,6 @@ class TalkbackCoordinator(
                 sessionId,
                 session.groupAdmissionReadyScope,
                 payload.moduleId,
-                signal.timestampMs,
                 nowMs,
                 nowElapsed,
             )
@@ -20330,7 +20329,6 @@ class TalkbackCoordinator(
             session.id,
             session.groupAdmissionReadyScope,
             moduleId,
-            watermarkSignalTimestampMs = System.currentTimeMillis(),
             nowMs = System.currentTimeMillis(),
             nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
         )
@@ -22091,6 +22089,11 @@ class TalkbackCoordinator(
         val wasFormerlyAdmitted = session.admittedPeerHistory.remove(moduleId) != null
         session.pendingInviteeEndpoints.remove(moduleId)
         if (session.groupMembers.any { it.moduleId.value == moduleId }) return
+        groupAdmissionReadyObservations.onMemberReturnedToRoster(
+            session.id,
+            session.groupAdmissionReadyScope,
+            moduleId,
+        )
         session.groupMembers = session.groupMembers + remote
         GroupMembershipSupport.syncMembershipFromGroupMembers(session)
         bumpRosterEpoch(session, "member_joined")

@@ -169,12 +169,22 @@ class GroupAdmissionReadyObservationStore(
         byKey.keys.removeIf { it.startsWith("$sessionId|") }
     }
 
-    /** Revoke qualification but retain timestamp watermark for late HELLO rejection. */
+    /**
+     * Drop eviction tombstone after the peer is back on the canonical roster (fresh sender timeline).
+     */
+    fun onMemberReturnedToRoster(
+        sessionId: String,
+        sessionScope: Long,
+        senderModuleId: String,
+    ) {
+        byKey.remove(key(sessionId, sessionScope, senderModuleId))
+    }
+
+    /** Revoke qualification; watermark uses only this sender's prior signal timestamps. */
     fun revokeMember(
         sessionId: String,
         sessionScope: Long,
         senderModuleId: String,
-        watermarkSignalTimestampMs: Long,
         nowMs: Long,
         nowElapsedMs: Long,
     ) {
@@ -182,7 +192,6 @@ class GroupAdmissionReadyObservationStore(
         val previous = byKey[mapKey]
         val watermark =
             maxOf(
-                watermarkSignalTimestampMs,
                 previous?.lastSignalTimestampMs ?: 0L,
                 previous?.rejectReadyAtOrBeforeTimestampMs ?: 0L,
             )
@@ -211,9 +220,9 @@ class GroupAdmissionReadyObservationStore(
     ): Boolean {
         if (previous == null) return false
         if (!declarationFieldPresent || declaredAdmissionId.isNullOrBlank()) return false
+        if (previous.memberEvicted) return true
         if (signalTimestampMs > previous.rejectReadyAtOrBeforeTimestampMs) return false
         return previous.status == GroupAdmissionReadyObservationStatus.REVOKED ||
-            previous.memberEvicted ||
             previous.status == GroupAdmissionReadyObservationStatus.EXPIRED
     }
 
@@ -248,7 +257,9 @@ class GroupAdmissionReadyObservationStore(
                 ).also { byKey[key(previous.sessionId, previous.sessionScope, previous.senderModuleId)] = it }
             }
         }
-        if (previous.peerSupportsDeclaration && !declarationFieldPresent) {
+        if (previous.peerSupportsDeclaration &&
+            (!declarationFieldPresent || declaredAdmissionId.isNullOrBlank())
+        ) {
             val revoked =
                 previous.copy(
                     status = GroupAdmissionReadyObservationStatus.REVOKED,

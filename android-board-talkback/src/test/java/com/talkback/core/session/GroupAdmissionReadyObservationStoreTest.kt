@@ -38,7 +38,7 @@ class GroupAdmissionReadyObservationStoreTest {
     @Test fun probe_delayedAfterRevokeMember_staysRevoked() {
         store.applyFromHello(sid, scopeA, m, true, id, 100L, 10L, 1L, 1L)
         store.applyFromHello(sid, scopeA, m, false, null, 110L, 10L, 2L, 2L)
-        store.revokeMember(sid, scopeA, m, 110L, 2L, 2L)
+        store.revokeMember(sid, scopeA, m, 2L, 2L)
         store.applyFromHello(sid, scopeA, m, true, id, 105L, 10L, 3L, 3L)
         assertEquals(GroupAdmissionReadyObservationStatus.REVOKED, store.observation(sid, scopeA, m, 4L)!!.status)
     }
@@ -76,6 +76,35 @@ class GroupAdmissionReadyObservationStoreTest {
     @Test fun b1_03_legacyAbsentStaysUnknown() {
         store.applyFromHello(sid, scopeA, m, false, null, 5L, 100L, 5L, 5L)
         assertEquals(GroupAdmissionReadyObservationStatus.UNKNOWN, store.observation(sid, scopeA, m, 5L)!!.status)
+    }
+
+    @Test fun b112_01_peerAheadAfterEvict_lateReadyRejected() {
+        store.applyFromHello(sid, scopeA, m, true, id, 100L, 10L, 1L, 1L)
+        store.revokeMember(sid, scopeA, m, 1L, 1L)
+        store.applyFromHello(sid, scopeA, m, true, id, 105L, 10L, 2L, 2L)
+        assertFalse(store.isSuccessionEligible(sid, scopeA, m, 2L, 2L))
+        assertEquals(GroupAdmissionReadyObservationStatus.REVOKED, store.observation(sid, scopeA, m, 2L)!!.status)
+    }
+
+    @Test fun b112_02_peerBehindAfterRejoin_canRestoreReady() {
+        store.applyFromHello(sid, scopeA, m, true, id, 100L, 10L, 1L, 1L)
+        store.revokeMember(sid, scopeA, m, 1L, 1L)
+        store.onMemberReturnedToRoster(sid, scopeA, m)
+        store.applyFromHello(sid, scopeA, m, true, id, 95L, 10L, 2L, 2L)
+        assertTrue(store.isSuccessionEligible(sid, scopeA, m, 2L, 2L))
+    }
+
+    @Test fun b112_03_equalTimestampExplicitNullRevokesReady() {
+        store.applyFromHello(sid, scopeA, m, true, id, 50L, 10L, 1L, 1L)
+        store.applyFromHello(sid, scopeA, m, true, null, 50L, 10L, 1L, 1L)
+        assertEquals(GroupAdmissionReadyObservationStatus.REVOKED, store.observation(sid, scopeA, m, 1L)!!.status)
+    }
+
+    @Test fun b112_01_preEvictionSenderTimestamp_rejectedAfterEvict() {
+        store.applyFromHello(sid, scopeA, m, true, id, 100L, 10L, 1L, 1L)
+        store.revokeMember(sid, scopeA, m, 1L, 1L)
+        store.applyFromHello(sid, scopeA, m, true, id, 98L, 10L, 2L, 2L)
+        assertFalse(store.isSuccessionEligible(sid, scopeA, m, 2L, 2L))
     }
 
     @Test fun declarationExpiresAfterRetention() {
