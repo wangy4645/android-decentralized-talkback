@@ -12513,39 +12513,61 @@ class TalkbackCoordinator(
         val sessionId = payload.membershipSessionId?.takeIf { it.isNotBlank() } ?: return
         val channelId = payload.channelId?.takeIf { it.isNotBlank() } ?: return
         if (payload.membershipSessionType != SessionType.GROUP.name) return
-        val bound =
-            sessions.values.any {
+        val session =
+            sessions.values.firstOrNull {
                 it.type == SessionType.GROUP &&
                     it.accepted &&
                     it.id == sessionId &&
                     it.channelId == channelId
-            }
-        if (!bound) return
+            } ?: return
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        if (session.groupMembers.none { it.moduleId.value == payload.moduleId }) {
+            groupAdmissionReadyObservations.revokeMember(
+                sessionId,
+                session.groupAdmissionReadyScope,
+                payload.moduleId,
+                signal.timestampMs,
+                nowMs,
+                nowElapsed,
+            )
+            return
+        }
         groupAdmissionReadyObservations.applyFromHello(
             sessionId = sessionId,
+            sessionScope = session.groupAdmissionReadyScope,
             senderModuleId = payload.moduleId,
             declarationFieldPresent = payload.senderActiveAdmissionFieldPresent,
             declaredAdmissionId = payload.senderActiveAdmissionId,
             signalTimestampMs = signal.timestampMs,
             senderOnlineSinceMs = payload.onlineSinceMs.takeIf { it > 0L },
             nowMs = nowMs,
+            nowElapsedMs = nowElapsed,
         )
     }
 
     internal fun testAdmissionReadyObservationStatus(sessionId: String, moduleId: String): String? =
         runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync null
             groupAdmissionReadyObservations
-                .observation(sessionId, moduleId, System.currentTimeMillis())
+                .observation(
+                    sessionId,
+                    session.groupAdmissionReadyScope,
+                    moduleId,
+                    System.currentTimeMillis(),
+                )
                 ?.status
                 ?.name
         }
 
     internal fun testAdmissionReadyIsReady(sessionId: String, moduleId: String): Boolean =
         runOnCoordinatorSync {
-            groupAdmissionReadyObservations.isReady(
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+            groupAdmissionReadyObservations.isSuccessionEligible(
                 sessionId,
+                session.groupAdmissionReadyScope,
                 moduleId,
                 System.currentTimeMillis(),
+                android.os.SystemClock.elapsedRealtime(),
             )
         }
 
@@ -14661,6 +14683,7 @@ class TalkbackCoordinator(
         stopSessionCapture(session)
         setPlaybackEnabled(session, enabled = false, reason = "yield_duplicate")
         val sessionId = session.id
+        groupAdmissionReadyObservations.clearSession(sessionId)
         sessions.remove(sessionId)
         pendingIceBySession.remove(sessionId)
         pendingGroupJoinsBySession.remove(sessionId)
@@ -14789,6 +14812,7 @@ class TalkbackCoordinator(
     }
 
     private fun abandonLocalGroupSession(session: TalkbackSession) {
+        groupAdmissionReadyObservations.clearSession(session.id)
         sessions.remove(session.id)
         pendingGroupJoinsBySession.remove(session.id)
         pendingIceBySession.remove(session.id)
@@ -20302,7 +20326,14 @@ class TalkbackCoordinator(
         }
         bumpRosterEpoch(session, "member_evicted")
         session.touch()
-        groupAdmissionReadyObservations.clearMember(session.id, moduleId)
+        groupAdmissionReadyObservations.revokeMember(
+            session.id,
+            session.groupAdmissionReadyScope,
+            moduleId,
+            watermarkSignalTimestampMs = System.currentTimeMillis(),
+            nowMs = System.currentTimeMillis(),
+            nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+        )
         log("${sessionTag(session)} EVICTED member $moduleId")
         reconcileGroupFloorAuthority(session, "member_evicted")
     }
@@ -25854,6 +25885,7 @@ class TalkbackCoordinator(
     }
 
     private fun logicallyInvalidateGroupSession(session: TalkbackSession) {
+        groupAdmissionReadyObservations.clearSession(session.id)
         sessions.remove(session.id)
         pendingGroupJoinsBySession.remove(session.id)
         pendingIceBySession.remove(session.id)

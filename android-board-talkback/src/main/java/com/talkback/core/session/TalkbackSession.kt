@@ -18,7 +18,9 @@ class TalkbackSession(
     val type: SessionType,
     val local: EndpointAddress,
     val channelId: String?,
-    val traceId: String = UUID.randomUUID().toString().take(8)
+    val traceId: String = UUID.randomUUID().toString().take(8),
+    /** Isolates B1 admission-ready observations across session objects sharing the same [id]. */
+    val groupAdmissionReadyScope: Long = System.nanoTime(),
 ) {
     val ptt = PttStateMachine()
     val floorOwner = FloorOwner()
