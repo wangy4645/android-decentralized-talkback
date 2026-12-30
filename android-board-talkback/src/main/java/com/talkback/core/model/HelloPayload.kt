@@ -116,6 +116,10 @@ data class HelloPayload(
     val conferenceStarMediaFacts: ConferenceStarMediaFactsDigest? = null,
     /** Optional Profile01 signing / establishment SPKI for late mesh peers. */
     val meshTrust: MeshPeerTrustHelloDigest? = null,
+    /** Sender declares an ACTIVE floor admission id for the scoped GROUP session (B1). */
+    val senderActiveAdmissionId: String? = null,
+    /** Populated by [decode]; true when JSON contained senderActiveAdmissionId. */
+    val senderActiveAdmissionFieldPresent: Boolean = false,
 ) {
     fun encode(): String {
         val arr = JSONArray()
@@ -189,6 +193,9 @@ data class HelloPayload(
             )
         }
         meshTrust?.let { json.put("meshTrust", it.encodeJson()) }
+        senderActiveAdmissionId?.takeIf { it.isNotBlank() }?.let {
+            json.put("senderActiveAdmissionId", it)
+        }
         return json.toString()
     }
 
@@ -224,6 +231,13 @@ data class HelloPayload(
                     json.optJSONObject("conferenceStarMediaFacts")
                 ),
                 meshTrust = MeshPeerTrustHelloDigest.decodeJson(json.optJSONObject("meshTrust")),
+                senderActiveAdmissionId =
+                    if (json.has("senderActiveAdmissionId") && !json.isNull("senderActiveAdmissionId")) {
+                        json.optString("senderActiveAdmissionId").takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    },
+                senderActiveAdmissionFieldPresent = json.has("senderActiveAdmissionId"),
             )
         }.getOrNull()
 

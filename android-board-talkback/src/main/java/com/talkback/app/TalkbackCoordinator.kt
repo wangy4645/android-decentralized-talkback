@@ -265,7 +265,9 @@ import com.talkback.core.session.GroupE4RejoinAdmissionSupport
 import com.talkback.core.session.AdmissionFactsApplyResult
 import com.talkback.core.session.GroupAcceptAdmissionResult
 import com.talkback.core.session.GroupFloorAdmissionDiag
+import com.talkback.core.session.GroupAdmissionReadyObservationStore
 import com.talkback.core.session.GroupFloorAdmissionSupport
+import com.talkback.core.session.GroupHelloSenderActiveAdmission
 import com.talkback.core.session.LocalAdmissionInviteDecision
 import com.talkback.core.session.LocalFloorAdmissionState
 import com.talkback.core.ptt.FloorAdmissionId
@@ -1777,6 +1779,7 @@ class TalkbackCoordinator(
         }
     }
     private val remoteHealthByModule = ConcurrentHashMap<String, AnchorHealthSnapshot>()
+    private val groupAdmissionReadyObservations = GroupAdmissionReadyObservationStore()
     private val lastAuthorityReachableBySession = ConcurrentHashMap<String, Boolean>()
     /** Per-edge last [RecoveryCapabilitySignature] for materiality detection (ADR-0022 R28-G). */
     private val lastRecoveryCapabilityByEdge = ConcurrentHashMap<ConferenceEdgeKey, RecoveryCapabilitySignature>()
@@ -4193,6 +4196,7 @@ class TalkbackCoordinator(
         val session = sessions[sessionId] ?: return@runOnCoordinator
         if (session.type != SessionType.GROUP) return@runOnCoordinator
         sessions.remove(sessionId)
+        groupAdmissionReadyObservations.clearSession(sessionId)
         pendingGroupJoinsBySession.remove(sessionId)
         pendingIceBySession.remove(sessionId)
         releaseSessionMedia(session)
@@ -12480,6 +12484,7 @@ class TalkbackCoordinator(
         reconcileRejoinableConferenceFromHello(payload, now)
         recordAuthorityDigestFromHello(payload)
         recordAuthorityFloorSnapshotFromHello(payload)
+        observeSenderActiveAdmissionFromHello(signal, payload, now)
         maybeRequestGroupResyncFromHello(payload)
         CoordinatorTaskAttribution.scoped(
             CoordinatorTaskAttribution.Kind.LATE_PEER,
@@ -12498,6 +12503,54 @@ class TalkbackCoordinator(
             onRemoteModuleRecovered(payload.moduleId)
         }
         maybeNotifyPostTerminalDispatchCapable(payload.moduleId)
+    }
+
+    private fun observeSenderActiveAdmissionFromHello(
+        signal: SignalEnvelope,
+        payload: HelloPayload,
+        nowMs: Long,
+    ) {
+        val sessionId = payload.membershipSessionId?.takeIf { it.isNotBlank() } ?: return
+        val channelId = payload.channelId?.takeIf { it.isNotBlank() } ?: return
+        if (payload.membershipSessionType != SessionType.GROUP.name) return
+        val bound =
+            sessions.values.any {
+                it.type == SessionType.GROUP &&
+                    it.accepted &&
+                    it.id == sessionId &&
+                    it.channelId == channelId
+            }
+        if (!bound) return
+        groupAdmissionReadyObservations.applyFromHello(
+            sessionId = sessionId,
+            senderModuleId = payload.moduleId,
+            declarationFieldPresent = payload.senderActiveAdmissionFieldPresent,
+            declaredAdmissionId = payload.senderActiveAdmissionId,
+            signalTimestampMs = signal.timestampMs,
+            senderOnlineSinceMs = payload.onlineSinceMs.takeIf { it > 0L },
+            nowMs = nowMs,
+        )
+    }
+
+    internal fun testAdmissionReadyObservationStatus(sessionId: String, moduleId: String): String? =
+        runOnCoordinatorSync {
+            groupAdmissionReadyObservations
+                .observation(sessionId, moduleId, System.currentTimeMillis())
+                ?.status
+                ?.name
+        }
+
+    internal fun testAdmissionReadyIsReady(sessionId: String, moduleId: String): Boolean =
+        runOnCoordinatorSync {
+            groupAdmissionReadyObservations.isReady(
+                sessionId,
+                moduleId,
+                System.currentTimeMillis(),
+            )
+        }
+
+    internal fun testClearAdmissionReadyObservations(sessionId: String) = runOnCoordinator {
+        groupAdmissionReadyObservations.clearSession(sessionId)
     }
 
     private fun applyAuthorityFloorSnapshotFromHello(payload: HelloPayload) {
@@ -20249,6 +20302,7 @@ class TalkbackCoordinator(
         }
         bumpRosterEpoch(session, "member_evicted")
         session.touch()
+        groupAdmissionReadyObservations.clearMember(session.id, moduleId)
         log("${sessionTag(session)} EVICTED member $moduleId")
         reconcileGroupFloorAuthority(session, "member_evicted")
     }
@@ -22909,6 +22963,8 @@ class TalkbackCoordinator(
                 groupSessionForFloor?.let {
                     floorSnapshotDigestForHelloRecipient(it, recipientModuleId)
                 }
+            val scopedGroupSession =
+                digestSession?.takeIf { it.type == SessionType.GROUP && it.accepted }
             val payload =
                 HelloPayload(
                     moduleId = localModuleId.value,
@@ -22930,6 +22986,10 @@ class TalkbackCoordinator(
                     meshTrust =
                         groupEstablishmentHelloTrust?.buildLocalHelloDigest()
                             ?: meshHelloPeerTrustSupplement?.buildLocalHelloDigest(),
+                    senderActiveAdmissionId =
+                        scopedGroupSession?.let {
+                            GroupHelloSenderActiveAdmission.senderActiveAdmissionIdForSession(it)
+                        },
                 ).encode()
             sendSignal(
                 peer,

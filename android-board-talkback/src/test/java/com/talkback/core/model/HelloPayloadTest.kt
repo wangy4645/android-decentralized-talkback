@@ -169,6 +169,45 @@ class HelloPayloadTest {
     }
 
     @Test
+    fun b1_01_encodeDecode_senderActiveAdmissionId() {
+        val payload =
+            HelloPayload(
+                moduleId = "M03",
+                endpoints = emptyList(),
+                channelId = "CH-01",
+                membershipSessionId = "grp:CH-01",
+                membershipSessionType = "GROUP",
+                senderActiveAdmissionId = "adm-live-1",
+            )
+        val raw = payload.encode()
+        assertTrue(raw.contains("senderActiveAdmissionId"))
+        val decoded = HelloPayload.decode(raw)!!
+        assertEquals("adm-live-1", decoded.senderActiveAdmissionId)
+        assertTrue(decoded.senderActiveAdmissionFieldPresent)
+    }
+
+    @Test
+    fun b1_02_encode_omitsSenderActiveAdmissionWhenNull() {
+        val raw =
+            HelloPayload(
+                moduleId = "M02",
+                endpoints = emptyList(),
+                channelId = "CH-01",
+            ).encode()
+        assertFalse(raw.contains("senderActiveAdmissionId"))
+        val decoded = HelloPayload.decode(raw)!!
+        assertFalse(decoded.senderActiveAdmissionFieldPresent)
+    }
+
+    @Test
+    fun b1_03_legacyWire_hasNoSenderField() {
+        val raw = """{"moduleId":"M02","endpoints":[],"channelId":"CH-01"}"""
+        val decoded = HelloPayload.decode(raw)!!
+        assertNull(decoded.senderActiveAdmissionId)
+        assertFalse(decoded.senderActiveAdmissionFieldPresent)
+    }
+
+    @Test
     fun encodeDecode_prrTransportEpoch_roundTrips() {
         val payload = HelloPayload(
             moduleId = "M01",

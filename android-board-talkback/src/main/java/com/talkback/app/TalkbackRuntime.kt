@@ -1206,6 +1206,15 @@ class TalkbackRuntime(
     internal fun testActiveAdmissionId(sessionId: String, moduleId: String): String? =
         coordinator.testActiveAdmissionId(sessionId, moduleId)
 
+    internal fun testAdmissionReadyIsReady(sessionId: String, moduleId: String): Boolean =
+        coordinator.testAdmissionReadyIsReady(sessionId, moduleId)
+
+    internal fun testAdmissionReadyObservationStatus(sessionId: String, moduleId: String): String? =
+        coordinator.testAdmissionReadyObservationStatus(sessionId, moduleId)
+
+    internal fun testClearAdmissionReadyObservations(sessionId: String) =
+        coordinator.testClearAdmissionReadyObservations(sessionId)
+
     internal fun testClearMemberAdmissionFact(sessionId: String, moduleId: String): Boolean =
         coordinator.testClearMemberAdmissionFact(sessionId, moduleId)
 
