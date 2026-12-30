@@ -841,26 +841,21 @@ object GroupFloorAdmissionSupport {
                     cycle.conflict?.conflictType == AdmissionFactConflictType.INVALID_LOCAL_FACT) &&
                 !cycle.authorityChanged
 
-        if (factsWriter != null &&
-            snapshotRosterEpoch < session.rosterEpoch &&
-            session.localGroupFloorAdmission.state == LocalFloorAdmissionState.ACCEPT_SENT
+        if (qualifiesForLocalConfirmOnlyFromAdmissionSnapshot(
+                session,
+                facts,
+                snapshotRosterEpoch,
+                senderModuleId,
+                admissionAuthorityId,
+            )
         ) {
-            val raw = facts[local]
-            val factId = raw?.let { FloorAdmissionId.parse(it) }
-            val candidate = session.localGroupFloorAdmission.admissionId
-            if (factId != null &&
-                candidate != null &&
-                factId == candidate &&
-                cycle.compatible
-            ) {
-                return MembershipSnapshotDecision(
-                    allowRoster = false,
-                    allowFloorAdopt = false,
-                    allowFactsWrite = true,
-                    localConfirmOnly = true,
-                    reason = "low_epoch_local_confirm_only",
-                )
-            }
+            return MembershipSnapshotDecision(
+                allowRoster = false,
+                allowFloorAdopt = false,
+                allowFactsWrite = false,
+                localConfirmOnly = true,
+                reason = "low_epoch_local_confirm_only",
+            )
         }
 
         if (localCycleConflict) {
@@ -915,6 +910,40 @@ object GroupFloorAdmissionSupport {
                 else -> "roster_ok"
             },
         )
+    }
+
+    /**
+     * Admission authority may confirm the local ACCEPT_SENT candidate from a snapshot
+     * without roster, remote facts, or watermark changes (split authority path included).
+     */
+    fun qualifiesForLocalConfirmOnlyFromAdmissionSnapshot(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        snapshotRosterEpoch: Long,
+        senderModuleId: String,
+        admissionAuthorityId: String?,
+    ): Boolean {
+        if (session.type != SessionType.GROUP) return false
+        if (admissionAuthorityId.isNullOrBlank() || senderModuleId != admissionAuthorityId) {
+            return false
+        }
+        if (snapshotRosterEpoch >= session.rosterEpoch) return false
+        val local = session.local.moduleId.value
+        val localAdmission = session.localGroupFloorAdmission
+        if (localAdmission.state != LocalFloorAdmissionState.ACCEPT_SENT) return false
+        val candidate = localAdmission.admissionId ?: return false
+        if (candidate.value in session.retiredLocalAdmissionIds) return false
+        val factId =
+            facts[local]?.let { FloorAdmissionId.parse(it) } ?: return false
+        if (factId != candidate) return false
+        val cycle =
+            checkAdmissionFactsCompatibleWithCurrentCycle(
+                session,
+                facts,
+                snapshotRosterEpoch,
+                admissionAuthorityId,
+            )
+        return cycle.compatible
     }
 
     fun tryLocalConfirmOnlyFromSnapshot(

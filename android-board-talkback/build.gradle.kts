@@ -473,6 +473,7 @@ android {
                     "com/talkback/app/GroupMediaLinkLossSessionRetentionTest.kt",
                     "com/talkback/app/GroupR124AdmissionAuthorityBoundaryTest.kt",
                     "com/talkback/app/GroupR124ASnapshotRegressionTest.kt",
+                    "com/talkback/app/GroupR124B0SplitLocalConfirmIntegrationTest.kt",
                     "com/talkback/app/FloorAdmissionMissingSelfSnapshotIntegrationTest.kt",
                     "com/talkback/core/session/GroupMembershipSupportTest.kt",
                     "com/talkback/app/TestTalkbackNode.kt",

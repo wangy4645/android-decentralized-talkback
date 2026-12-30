@@ -21455,6 +21455,47 @@ class TalkbackCoordinator(
         return boundInitiator
     }
 
+    private fun tryApplyMembershipSnapshotLocalConfirmOnly(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        snapshotRosterEpoch: Long,
+        senderId: String,
+        admissionAuthorityId: String?,
+        caller: EndpointAddress,
+        fromPeer: PeerTarget,
+        decisionReason: String = "low_epoch_local_confirm_only",
+    ): Boolean {
+        if (!GroupFloorAdmissionSupport.qualifiesForLocalConfirmOnlyFromAdmissionSnapshot(
+                session,
+                facts,
+                snapshotRosterEpoch,
+                senderId,
+                admissionAuthorityId,
+            )
+        ) {
+            return false
+        }
+        rememberSignalPeer(caller.moduleId.value, fromPeer)
+        session.remotePeersByModule[caller.moduleId.value] = fromPeer
+        val authority = resolveGroupAdmissionAuthorityId(session) ?: admissionAuthorityId ?: return false
+        if (!GroupFloorAdmissionSupport.tryLocalConfirmOnlyFromSnapshot(
+                session,
+                facts,
+                authority,
+                caller.moduleId.value,
+            )
+        ) {
+            return false
+        }
+        log(
+            "${sessionTag(session)} localAdmissionConfirmedFromSnapshot " +
+                "reason=$decisionReason from=${caller.moduleId.value} " +
+                "remoteEpoch=$snapshotRosterEpoch localEpoch=${session.rosterEpoch}"
+        )
+        onGroupConvergenceBoundary(session)
+        return true
+    }
+
     private fun tryApplyMembershipSnapshotInvite(
         signal: SignalEnvelope,
         fromPeer: PeerTarget,
@@ -21537,6 +21578,18 @@ class TalkbackCoordinator(
                     }
                 }
             }
+            if (tryApplyMembershipSnapshotLocalConfirmOnly(
+                    session,
+                    snapshot.floorAdmissionFactsByModuleId,
+                    snapshot.rosterEpoch,
+                    senderId,
+                    admissionAuthorityId,
+                    caller,
+                    fromPeer,
+                )
+            ) {
+                return true
+            }
             rememberSignalPeer(caller.moduleId.value, fromPeer)
             session.remotePeersByModule[caller.moduleId.value] = fromPeer
             val factsAuthorityId = admissionFactsSenderAuthorityId(
@@ -21607,24 +21660,16 @@ class TalkbackCoordinator(
                 )
             }
         if (snapshotDecision.localConfirmOnly) {
-            rememberSignalPeer(caller.moduleId.value, fromPeer)
-            session.remotePeersByModule[caller.moduleId.value] = fromPeer
-            val authority = resolveGroupAdmissionAuthorityId(session) ?: admissionAuthorityId
-            if (authority != null &&
-                GroupFloorAdmissionSupport.tryLocalConfirmOnlyFromSnapshot(
-                    session,
-                    snapshot.floorAdmissionFactsByModuleId,
-                    authority,
-                    caller.moduleId.value,
-                )
-            ) {
-                log(
-                    "${sessionTag(session)} localAdmissionConfirmedFromSnapshot " +
-                        "reason=${snapshotDecision.reason} from=${caller.moduleId.value} " +
-                        "remoteEpoch=${snapshot.rosterEpoch} localEpoch=${session.rosterEpoch}"
-                )
-                onGroupConvergenceBoundary(session)
-            }
+            tryApplyMembershipSnapshotLocalConfirmOnly(
+                session,
+                snapshot.floorAdmissionFactsByModuleId,
+                snapshot.rosterEpoch,
+                senderId,
+                admissionAuthorityId,
+                caller,
+                fromPeer,
+                decisionReason = snapshotDecision.reason,
+            )
             return true
         }
         if (!snapshotDecision.allowRoster) {
