@@ -777,63 +777,156 @@ object GroupFloorAdmissionSupport {
         return AdmissionFactsApplyResult(applied = applied || factsWriterHandover)
     }
 
-    enum class MembershipSnapshotRosterGate {
-        /** Roster and facts may apply under normal writer rules. */
-        APPLY,
-        /** Apply roster only; facts must not mutate admission state. */
-        APPLY_ROSTER_SUPPRESS_FACTS,
-        /** Snapshot must not change roster, floor authority, or admission watermarks. */
-        REJECT,
+    data class MembershipSnapshotDecision(
+        val allowRoster: Boolean,
+        val allowFloorAdopt: Boolean,
+        val allowFactsWrite: Boolean,
+        val localConfirmOnly: Boolean = false,
+        val reason: String,
+    ) {
+        companion object {
+            fun reject(reason: String) =
+                MembershipSnapshotDecision(
+                    allowRoster = false,
+                    allowFloorAdopt = false,
+                    allowFactsWrite = false,
+                    reason = reason,
+                )
+        }
     }
 
     /**
-     * Separates read-only cycle evidence from facts write authority.
-     * Call before [GroupMembershipSupport.applyMembershipSnapshot] and floor handover.
+     * Roster, floor adopt, and facts write are decided independently before mutation.
      */
-    fun gateMembershipSnapshotRosterApply(
+    fun decideMembershipSnapshotApply(
         session: TalkbackSession,
         facts: Map<String, String>,
         snapshotRosterEpoch: Long,
         senderModuleId: String,
+        rosterAuthorityId: String?,
         admissionAuthorityId: String?,
-    ): MembershipSnapshotRosterGate {
-        if (session.type != SessionType.GROUP) return MembershipSnapshotRosterGate.APPLY
-        if (facts.isEmpty()) return MembershipSnapshotRosterGate.APPLY
+        bootstrapSnapshotAuthority: Boolean,
+    ): MembershipSnapshotDecision {
+        if (session.type != SessionType.GROUP) {
+            return MembershipSnapshotDecision(
+                allowRoster = true,
+                allowFloorAdopt = true,
+                allowFactsWrite = true,
+                reason = "non_group",
+            )
+        }
+        val local = session.local.moduleId.value
         val factsWriter =
             admissionAuthorityId?.takeIf { it.isNotBlank() && senderModuleId == it }
+        val senderIsRosterAuthority =
+            !rosterAuthorityId.isNullOrBlank() && senderModuleId == rosterAuthorityId
+        if (!senderIsRosterAuthority) {
+            return MembershipSnapshotDecision.reject("non_roster_sender")
+        }
         val cycleIncoming = factsWriter ?: session.floorAdmissionFactsAuthorityModuleId
         val cycle =
-            checkAdmissionFactsCompatibleWithCurrentCycle(
-                session,
-                facts,
-                snapshotRosterEpoch,
-                cycleIncoming,
+            if (facts.isEmpty()) {
+                AdmissionFactsCycleCheck(compatible = true)
+            } else {
+                checkAdmissionFactsCompatibleWithCurrentCycle(
+                    session,
+                    facts,
+                    snapshotRosterEpoch,
+                    cycleIncoming,
+                )
+            }
+        val localCycleConflict =
+            !cycle.compatible &&
+                (cycle.conflict?.conflictType == AdmissionFactConflictType.LOCAL_ID_MISMATCH ||
+                    cycle.conflict?.conflictType == AdmissionFactConflictType.INVALID_LOCAL_FACT) &&
+                !cycle.authorityChanged
+
+        if (factsWriter != null &&
+            snapshotRosterEpoch < session.rosterEpoch &&
+            session.localGroupFloorAdmission.state == LocalFloorAdmissionState.ACCEPT_SENT
+        ) {
+            val raw = facts[local]
+            val factId = raw?.let { FloorAdmissionId.parse(it) }
+            val candidate = session.localGroupFloorAdmission.admissionId
+            if (factId != null &&
+                candidate != null &&
+                factId == candidate &&
+                cycle.compatible
+            ) {
+                return MembershipSnapshotDecision(
+                    allowRoster = false,
+                    allowFloorAdopt = false,
+                    allowFactsWrite = true,
+                    localConfirmOnly = true,
+                    reason = "low_epoch_local_confirm_only",
+                )
+            }
+        }
+
+        if (localCycleConflict) {
+            return MembershipSnapshotDecision.reject("local_admission_cycle_conflict")
+        }
+
+        val awaitingLocalAdmission =
+            session.localGroupFloorAdmission.state == LocalFloorAdmissionState.ACCEPT_SENT ||
+                session.localGroupFloorAdmission.state == LocalFloorAdmissionState.PENDING
+        if (awaitingLocalAdmission &&
+            snapshotRosterEpoch > session.rosterEpoch &&
+            local !in facts.keys
+        ) {
+            return MembershipSnapshotDecision(
+                allowRoster = false,
+                allowFloorAdopt = false,
+                allowFactsWrite = false,
+                reason = "roster_deferred_missing_local_fact",
             )
-        if (!cycle.compatible) {
-            val type = cycle.conflict?.conflictType
-            val localBlocks =
-                (type == AdmissionFactConflictType.LOCAL_ID_MISMATCH ||
-                    type == AdmissionFactConflictType.INVALID_LOCAL_FACT) &&
-                    !cycle.authorityChanged
-            if (localBlocks) return MembershipSnapshotRosterGate.REJECT
-            if (factsWriter != null && !cycle.authorityChanged) {
-                return MembershipSnapshotRosterGate.REJECT
-            }
-            if (factsWriter == null) {
-                if (snapshotRosterEpoch < session.floorAdmissionFactsEpochWatermark) {
-                    return MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS
-                }
-                if (snapshotRosterEpoch > session.rosterEpoch) {
-                    return MembershipSnapshotRosterGate.REJECT
-                }
-                return MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS
-            }
         }
-        return if (factsWriter == null) {
-            MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS
-        } else {
-            MembershipSnapshotRosterGate.APPLY
+
+        if (bootstrapSnapshotAuthority) {
+            return MembershipSnapshotDecision(
+                allowRoster = true,
+                allowFloorAdopt = true,
+                allowFactsWrite = factsWriter != null && cycle.compatible,
+                reason = "bootstrap_correction",
+            )
         }
+
+        if (factsWriter != null) {
+            if (!cycle.compatible && !cycle.authorityChanged) {
+                return MembershipSnapshotDecision.reject("admission_facts_cycle_conflict")
+            }
+            return MembershipSnapshotDecision(
+                allowRoster = true,
+                allowFloorAdopt = true,
+                allowFactsWrite = true,
+                reason = "admission_authority_snapshot",
+            )
+        }
+
+        val piggybackFacts = facts.isNotEmpty()
+        val remoteStalePiggyback = piggybackFacts && !cycle.compatible && !cycle.authorityChanged
+        return MembershipSnapshotDecision(
+            allowRoster = true,
+            allowFloorAdopt = !remoteStalePiggyback,
+            allowFactsWrite = false,
+            reason = when {
+                remoteStalePiggyback -> "roster_ok_suppress_stale_piggyback_facts"
+                piggybackFacts -> "roster_ok_suppress_piggyback_facts"
+                else -> "roster_ok"
+            },
+        )
+    }
+
+    fun tryLocalConfirmOnlyFromSnapshot(
+        session: TalkbackSession,
+        facts: Map<String, String>,
+        authorityModuleId: String,
+        senderModuleId: String,
+    ): Boolean {
+        if (senderModuleId != authorityModuleId) return false
+        val local = session.local.moduleId.value
+        val id = facts[local]?.let { FloorAdmissionId.parse(it) } ?: return false
+        return tryConfirmLocalAdmissionFromAuthoritySnapshot(session, id)
     }
 
     fun remoteAdmissionFactsWouldBePruned(

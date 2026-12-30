@@ -1009,6 +1009,9 @@ class TalkbackRuntime(
     internal fun testSimulateLocalMembershipBootstrapDrift(sessionId: String): Boolean =
         coordinator.testSimulateLocalMembershipBootstrapDrift(sessionId)
 
+    internal fun testSimulateAcceptSentAdmission(sessionId: String, admissionId: String): Boolean =
+        coordinator.testSimulateAcceptSentAdmission(sessionId, admissionId)
+
     internal fun testEnsureMemberPendingAdmission(sessionId: String, moduleId: String): String? =
         coordinator.testEnsureMemberPendingAdmission(sessionId, moduleId)
 

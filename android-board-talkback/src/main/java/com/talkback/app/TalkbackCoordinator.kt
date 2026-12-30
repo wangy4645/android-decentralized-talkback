@@ -11419,6 +11419,15 @@ class TalkbackCoordinator(
             true
         }
 
+    internal fun testSimulateAcceptSentAdmission(sessionId: String, admissionId: String): Boolean =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+            val id = FloorAdmissionId.parse(admissionId) ?: return@runOnCoordinatorSync false
+            session.localGroupFloorAdmission.state = LocalFloorAdmissionState.ACCEPT_SENT
+            session.localGroupFloorAdmission.admissionId = id
+            true
+        }
+
     internal fun testEnsureMemberPendingAdmission(sessionId: String, moduleId: String): String? =
         runOnCoordinatorSync {
             val session = sessions[sessionId] ?: return@runOnCoordinatorSync null
@@ -21578,34 +21587,59 @@ class TalkbackCoordinator(
             )
             return true
         }
-        var suppressAdmissionFactsOnRoster = false
-        var skipFloorAuthorityFromMembershipSnapshot = false
-        if (session.type == SessionType.GROUP) {
-            when (
-                GroupFloorAdmissionSupport.gateMembershipSnapshotRosterApply(
+        val snapshotDecision =
+            if (session.type == SessionType.GROUP) {
+                GroupFloorAdmissionSupport.decideMembershipSnapshotApply(
                     session,
                     snapshot.floorAdmissionFactsByModuleId,
                     snapshot.rosterEpoch,
                     senderId,
+                    rosterAuthorityId,
                     admissionAuthorityId,
+                    bootstrapSnapshotAuthority,
+                )
+            } else {
+                GroupFloorAdmissionSupport.MembershipSnapshotDecision(
+                    allowRoster = true,
+                    allowFloorAdopt = true,
+                    allowFactsWrite = true,
+                    reason = "conference",
+                )
+            }
+        if (snapshotDecision.localConfirmOnly) {
+            rememberSignalPeer(caller.moduleId.value, fromPeer)
+            session.remotePeersByModule[caller.moduleId.value] = fromPeer
+            val authority = resolveGroupAdmissionAuthorityId(session) ?: admissionAuthorityId
+            if (authority != null &&
+                GroupFloorAdmissionSupport.tryLocalConfirmOnlyFromSnapshot(
+                    session,
+                    snapshot.floorAdmissionFactsByModuleId,
+                    authority,
+                    caller.moduleId.value,
                 )
             ) {
-                GroupFloorAdmissionSupport.MembershipSnapshotRosterGate.REJECT -> {
-                    log(
-                        "${sessionTag(session)} snapshotIgnored " +
-                            "reason=STALE_MEMBERSHIP_SNAPSHOT from=${caller.moduleId.value} " +
-                            "remoteEpoch=${snapshot.rosterEpoch} localEpoch=${session.rosterEpoch}"
-                    )
-                    return true
-                }
-                GroupFloorAdmissionSupport.MembershipSnapshotRosterGate.APPLY_ROSTER_SUPPRESS_FACTS -> {
-                    suppressAdmissionFactsOnRoster = true
-                    skipFloorAuthorityFromMembershipSnapshot =
-                        snapshot.floorAdmissionFactsByModuleId.isNotEmpty()
-                }
-                GroupFloorAdmissionSupport.MembershipSnapshotRosterGate.APPLY -> Unit
+                log(
+                    "${sessionTag(session)} localAdmissionConfirmedFromSnapshot " +
+                        "reason=${snapshotDecision.reason} from=${caller.moduleId.value} " +
+                        "remoteEpoch=${snapshot.rosterEpoch} localEpoch=${session.rosterEpoch}"
+                )
+                onGroupConvergenceBoundary(session)
             }
+            return true
         }
+        if (!snapshotDecision.allowRoster) {
+            log(
+                "${sessionTag(session)} snapshotIgnored " +
+                    "reason=${snapshotDecision.reason} from=${caller.moduleId.value} " +
+                    "remoteEpoch=${snapshot.rosterEpoch} localEpoch=${session.rosterEpoch}"
+            )
+            if (snapshotDecision.reason == "roster_deferred_missing_local_fact") {
+                maybeRecoverLocalFloorAdmission(session, System.currentTimeMillis())
+            }
+            return true
+        }
+        val suppressAdmissionFactsOnRoster = !snapshotDecision.allowFactsWrite
+        val skipFloorAuthorityFromMembershipSnapshot = !snapshotDecision.allowFloorAdopt
         rememberSignalPeer(caller.moduleId.value, fromPeer)
         session.remotePeersByModule[caller.moduleId.value] = fromPeer
         val localEpochBefore = session.rosterEpoch
@@ -21669,7 +21703,7 @@ class TalkbackCoordinator(
                     )
                 }
                 if (session.type == SessionType.GROUP) {
-                    if (!skipFloorAuthorityFromMembershipSnapshot) {
+                    if (snapshotDecision.allowFloorAdopt) {
                         payload.floorAuthorityModuleId.takeIf { it.isNotBlank() }?.let { named ->
                             adoptFloorAuthorityFromConfirmedMembership(
                                 session,

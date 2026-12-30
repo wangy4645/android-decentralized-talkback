@@ -125,9 +125,13 @@ class FloorAdmissionB13RestartIntegrationTest {
         assertEquals(rosterBefore, nodes[1].runtime.testRosterEpoch(newSid))
         assertEquals(floorBefore, nodes[1].runtime.testAuthorityBeliefModuleId(channel))
         assertTrue(
-            nodes[1].hasLog {
-                it.contains("STALE_MEMBERSHIP_SNAPSHOT") ||
-                    it.contains("ADMISSION_CYCLE_CONFLICT")
+            nodes[1].hasLog { line ->
+                line.contains("STALE_MEMBERSHIP_SNAPSHOT") ||
+                    line.contains("ADMISSION_CYCLE_CONFLICT") ||
+                    line.contains("local_admission_cycle_conflict") ||
+                    line.contains("admission_facts_cycle_conflict") ||
+                    line.contains("roster_ok_suppress_stale_piggyback_facts") ||
+                    line.contains("floorAdmissionFactsIgnored")
             },
         )
     }

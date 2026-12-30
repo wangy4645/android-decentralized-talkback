@@ -472,6 +472,8 @@ android {
                     "com/talkback/app/GroupInvMem001GroupBusyRejectTest.kt",
                     "com/talkback/app/GroupMediaLinkLossSessionRetentionTest.kt",
                     "com/talkback/app/GroupR124AdmissionAuthorityBoundaryTest.kt",
+                    "com/talkback/app/GroupR124ASnapshotRegressionTest.kt",
+                    "com/talkback/app/FloorAdmissionMissingSelfSnapshotIntegrationTest.kt",
                     "com/talkback/core/session/GroupMembershipSupportTest.kt",
                     "com/talkback/app/TestTalkbackNode.kt",
                     "com/talkback/core/discovery/FixedDiscoveryService.kt",

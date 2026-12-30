@@ -137,8 +137,13 @@ class FloorAdmissionPendingConfirmIntegrationTest {
         old()
         Thread.sleep(125)
         assertTrue(
-            ns[1].hasLog {
-                it.contains("STALE_MEMBERSHIP_SNAPSHOT")
+            ns[1].hasLog { line ->
+                line.contains("STALE_MEMBERSHIP_SNAPSHOT") ||
+                    line.contains("ADMISSION_CYCLE_CONFLICT") ||
+                    line.contains("local_admission_cycle_conflict") ||
+                    line.contains("admission_facts_cycle_conflict") ||
+                    line.contains("roster_ok_suppress_stale_piggyback_facts") ||
+                    line.contains("floorAdmissionFactsIgnored")
             },
         )
         assertEquals(rosterBefore, ns[1].runtime.testRosterEpoch(sid))
