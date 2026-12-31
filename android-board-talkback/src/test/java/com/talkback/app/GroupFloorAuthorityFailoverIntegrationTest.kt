@@ -16,6 +16,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -212,17 +213,110 @@ class GroupFloorAuthorityFailoverIntegrationTest {
                 admissionActive(m01)
         }
         val m01Logs = synchronized(m01.logs) { m01.logs.toList() }
-        val snapshotAccepted = m01Logs.any { it.contains("snapshotApplied") && it.contains("from=M02") }
+        val snapshotFromSuccessor = m01Logs.any { it.contains("snapshotApplied") && it.contains("from=M02") }
+        val membershipAuthorityCorrection = m01Logs.any { line ->
+            line.contains("FLOOR_AUTHORITY_MEMBERSHIP_ADOPT") &&
+                line.contains("named=M02") &&
+                line.contains("source=membership_snapshot")
+        }
         val m02KeepsAuthority = nodes.all { it.runtime.testAuthorityBeliefModuleId(channel) == "M02" }
         val m01Ptt = runCatching {
             assertTalksAndCaptures(m01, channel)
             true
         }.getOrDefault(false)
-        if (!rejoined || !snapshotAccepted || !m02KeepsAuthority || !m01Ptt) dumpLogs()
+        if (!rejoined || !snapshotFromSuccessor || !m02KeepsAuthority || !m01Ptt) dumpLogs()
         assertTrue(
-            "T3 rejoin rejoined=$rejoined snapshot=$snapshotAccepted authority=$m02KeepsAuthority ptt=$m01Ptt " +
-                "reject=" + m01Logs.filter { it.contains("snapshotIgnored") }.takeLast(4),
-            rejoined && snapshotAccepted && m02KeepsAuthority && m01Ptt,
+            "T3 e2e rejoined=$rejoined snapshot=$snapshotFromSuccessor " +
+                "membershipAdopt=$membershipAuthorityCorrection ptt=$m01Ptt",
+            rejoined && snapshotFromSuccessor && m02KeepsAuthority && m01Ptt,
+        )
+    }
+
+    /**
+     * T3-R1 guard: bootstrap snapshot applies when wire roster omits local (R-A regression).
+     * Re-adding `members.none { local }` in allowsBootstrapMembershipSnapshotAuthority breaks this.
+     */
+    @Test
+    fun t3_r1_bootstrapSnapshotAppliesWhenRosterOmitsLocal() {
+        val channel = "F14-T3R1"
+        start(listOf("M01", "M02", "M03", "M04"), 50921)
+        call(channel)
+        val m01 = node("M01")
+        val m02 = node("M02")
+        assertTrue(m01.runtime.testSimulateLocalMembershipBootstrapDrift(sid))
+        assertTrue(m01.runtime.testResetGroupFloorEpochForDesk(sid))
+        val survivors = listOf("M02", "M03", "M04")
+        val epoch = m02.runtime.testRosterEpoch(sid) + 1L
+        val logMark = synchronized(m01.logs) { m01.logs.size }
+        assertTrue(
+            m01.runtime.testInjectMembershipSnapshotInvite(
+                callerModuleId = "M02",
+                channelId = channel,
+                sessionId = sid,
+                fromPeer = PeerTarget(TestTalkbackNode.TEST_HOST, m02.port),
+                memberModuleIds = survivors,
+                rosterEpoch = epoch,
+            ),
+        )
+        val applied =
+            synchronized(m01.logs) { m01.logs.drop(logMark) }.any { line ->
+                line.contains("snapshotApplied") &&
+                    line.contains("from=M02") &&
+                    Regex("""members=3\b""").containsMatchIn(line)
+            }
+        if (!applied) dumpLogs()
+        assertTrue("bootstrap four-member snapshot without M01", applied)
+    }
+
+    /** T3-R2: retired M01 must not seize healthy M02 via partial {M01,M02} partition_merge invite. */
+    @Ignore("P1-1 reproduced on desk: partition_merge handover M02→M01; fix pending")
+    @Test
+    fun t3_r2_partialRosterInviteMustNotDisplaceHealthyM02Authority() {
+        val channel = "F14-T3R2"
+        val members = listOf("M01", "M02", "M03", "M04", "M05")
+        start(members, 50911)
+        call(channel)
+        leave("M01", channel, evict = false)
+        assertAuthority("M02", channel)
+        val survivors = listOf("M02", "M03", "M04", "M05")
+        val pruned = waitFor(MEMBER_EVICT_WAIT_MS) {
+            maintain(channel)
+            nodes.all { it.runtime.testGroupMemberModuleIds(sid).sorted() == survivors }
+        }
+        if (!pruned) dumpLogs()
+        assertTrue("survivors=$survivors actual=" + nodes.map { it.runtime.testGroupMemberModuleIds(sid) }, pruned)
+
+        val m01 = newNode(ModuleId("M01"), 50911, peers)
+        m01.start()
+        val m02 = node("M02")
+        val logMark = synchronized(m02.logs) { m02.logs.size }
+        val fromPeer = PeerTarget(TestTalkbackNode.TEST_HOST, m01.port)
+        assertTrue(
+            m02.runtime.testInjectGroupInvite(
+                callerModuleId = "M01",
+                channelId = channel,
+                sessionId = sid,
+                initiatorModuleId = "M01",
+                fromPeer = fromPeer,
+                memberModuleIds = listOf("M01", "M02"),
+            ),
+        )
+        Thread.sleep(400)
+        maintain(channel)
+        val authorityStable = waitFor(5_000) {
+            maintain(channel)
+            nodes.all { it.runtime.testAuthorityBeliefModuleId(channel) == "M02" }
+        }
+        val newLogs = synchronized(m02.logs) { m02.logs.drop(logMark) }
+        val partitionSteal = newLogs.filter { line ->
+            (line.contains("FLOOR_AUTHORITY_HANDOVER") && line.contains("partition_merge")) ||
+                (line.contains("FLOOR_AUTHORITY_MERGE_ADOPT") && line.contains("to=M01"))
+        }
+        if (!authorityStable || partitionSteal.isNotEmpty()) dumpLogs()
+        assertTrue(
+            "beliefs=" + nodes.map { it.moduleId.value to it.runtime.testAuthorityBeliefModuleId(channel) } +
+                " steal=$partitionSteal",
+            authorityStable && partitionSteal.isEmpty(),
         )
     }
 
