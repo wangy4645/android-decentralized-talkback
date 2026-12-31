@@ -1209,6 +1209,16 @@ class TalkbackRuntime(
     internal fun testAdmissionReadyIsReady(sessionId: String, moduleId: String): Boolean =
         coordinator.testAdmissionReadyIsReady(sessionId, moduleId)
 
+    internal fun testResolveFloorAuthoritySuccessor(sessionId: String): String? =
+        coordinator.testResolveFloorAuthoritySuccessor(sessionId)
+
+    internal fun testLocalIsFloorAuthority(sessionId: String): Boolean =
+        coordinator.testLocalIsFloorAuthority(sessionId)
+
+    internal fun testReconcileGroupFloorAuthority(sessionId: String, reason: String = "test") {
+        coordinator.testReconcileGroupFloorAuthority(sessionId, reason)
+    }
+
     internal fun testAdmissionReadyObservationStatus(sessionId: String, moduleId: String): String? =
         coordinator.testAdmissionReadyObservationStatus(sessionId, moduleId)
 

@@ -5,13 +5,33 @@ package com.talkback.core.session
  */
 object GroupHelloSenderActiveAdmission {
 
-    fun senderActiveAdmissionIdForSession(session: TalkbackSession): String? {
-        if (session.type != SessionType.GROUP || !session.accepted) return null
+    fun senderActiveAdmissionIdForSession(session: TalkbackSession): String? =
+        senderActiveAdmissionWireForSession(session).admissionId
+
+    data class SenderActiveAdmissionWire(
+        val fieldPresent: Boolean,
+        val admissionId: String?,
+    )
+
+    fun senderActiveAdmissionWireForSession(session: TalkbackSession): SenderActiveAdmissionWire {
+        if (session.type != SessionType.GROUP || !session.accepted) {
+            return SenderActiveAdmissionWire(fieldPresent = false, admissionId = null)
+        }
         val local = session.localGroupFloorAdmission
-        if (local.state != LocalFloorAdmissionState.ACTIVE) return null
-        val id = local.admissionId ?: return null
-        if (id.value in session.retiredLocalAdmissionIds) return null
-        return id.value
+        return when (local.state) {
+            LocalFloorAdmissionState.ACTIVE -> {
+                val id = local.admissionId?.takeIf { it.value !in session.retiredLocalAdmissionIds }?.value
+                if (id != null) {
+                    SenderActiveAdmissionWire(fieldPresent = true, admissionId = id)
+                } else {
+                    SenderActiveAdmissionWire(fieldPresent = true, admissionId = null)
+                }
+            }
+            LocalFloorAdmissionState.ACCEPT_SENT,
+            LocalFloorAdmissionState.PENDING,
+            -> SenderActiveAdmissionWire(fieldPresent = true, admissionId = null)
+            else -> SenderActiveAdmissionWire(fieldPresent = false, admissionId = null)
+        }
     }
 }
 
@@ -170,14 +190,32 @@ class GroupAdmissionReadyObservationStore(
     }
 
     /**
-     * Drop eviction tombstone after the peer is back on the canonical roster (fresh sender timeline).
+     * Authority roster confirmation: clear eviction tombstone only; keep sender timestamp watermarks.
      */
-    fun onMemberReturnedToRoster(
+    fun releaseRosterEvictionTombstone(
         sessionId: String,
         sessionScope: Long,
         senderModuleId: String,
     ) {
-        byKey.remove(key(sessionId, sessionScope, senderModuleId))
+        val mapKey = key(sessionId, sessionScope, senderModuleId)
+        val previous = byKey[mapKey] ?: return
+        if (!previous.memberEvicted) return
+        byKey[mapKey] =
+            previous.copy(
+                memberEvicted = false,
+                status =
+                    if (previous.status == GroupAdmissionReadyObservationStatus.READY) {
+                        GroupAdmissionReadyObservationStatus.READY
+                    } else {
+                        GroupAdmissionReadyObservationStatus.REVOKED
+                    },
+                admissionId =
+                    if (previous.status == GroupAdmissionReadyObservationStatus.READY) {
+                        previous.admissionId
+                    } else {
+                        null
+                    },
+            )
     }
 
     /** Revoke qualification; watermark uses only this sender's prior signal timestamps. */

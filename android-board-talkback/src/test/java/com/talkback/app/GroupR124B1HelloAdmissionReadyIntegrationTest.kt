@@ -187,7 +187,7 @@ class GroupR124B1HelloAdmissionReadyIntegrationTest {
             ),
             700L,
         )
-        assertTrue(m02.runtime.testAdmissionReadyIsReady(sid, "M03"))
+        assertTrue(waitFor { m02.runtime.testAdmissionReadyIsReady(sid, "M03") })
         m01.runtime.testEvictGroupMemberAtomic(sid, "M03")
         assertFalse(m01.runtime.testAdmissionReadyIsReady(sid, "M03"))
     }

@@ -86,12 +86,28 @@ class GroupAdmissionReadyObservationStoreTest {
         assertEquals(GroupAdmissionReadyObservationStatus.REVOKED, store.observation(sid, scopeA, m, 2L)!!.status)
     }
 
-    @Test fun b112_02_peerBehindAfterRejoin_canRestoreReady() {
+    @Test fun b112_02_lateOldHelloAfterRosterRelease_staysIneligible() {
         store.applyFromHello(sid, scopeA, m, true, id, 100L, 10L, 1L, 1L)
         store.revokeMember(sid, scopeA, m, 1L, 1L)
-        store.onMemberReturnedToRoster(sid, scopeA, m)
+        store.releaseRosterEvictionTombstone(sid, scopeA, m)
         store.applyFromHello(sid, scopeA, m, true, id, 95L, 10L, 2L, 2L)
+        assertFalse(store.isSuccessionEligible(sid, scopeA, m, 2L, 2L))
+    }
+
+    @Test fun b112_05_newAdmissionCycleRestoresAfterRosterRelease() {
+        val id2 = java.util.UUID.randomUUID().toString()
+        store.applyFromHello(sid, scopeA, m, true, id, 100L, 10L, 1L, 1L)
+        store.revokeMember(sid, scopeA, m, 1L, 1L)
+        store.releaseRosterEvictionTombstone(sid, scopeA, m)
+        store.applyFromHello(sid, scopeA, m, true, id2, 110L, 10L, 2L, 2L)
         assertTrue(store.isSuccessionEligible(sid, scopeA, m, 2L, 2L))
+    }
+
+    @Test fun b112_07_releaseTombstone_keepsHealthyReady() {
+        store.applyFromHello(sid, scopeA, m, true, id, 50L, 10L, 1L, 1L)
+        assertTrue(store.isSuccessionEligible(sid, scopeA, m, 1L, 1L))
+        store.releaseRosterEvictionTombstone(sid, scopeA, m)
+        assertTrue(store.isSuccessionEligible(sid, scopeA, m, 1L, 1L))
     }
 
     @Test fun b112_03_equalTimestampExplicitNullRevokesReady() {

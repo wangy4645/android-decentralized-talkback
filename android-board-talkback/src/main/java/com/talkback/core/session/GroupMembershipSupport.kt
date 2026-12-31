@@ -83,6 +83,22 @@ object GroupMembershipSupport {
         return rosterEpoch < session.membershipAuthoritySnapshotWatermarkMaxEpoch
     }
 
+    /** Same-epoch duplicate from membership authority that re-confirmed roster (not history watermark reject). */
+    fun isSameEpochAuthorityRosterReconfirm(
+        session: TalkbackSession,
+        rosterEpoch: Long,
+        memberModuleIds: Collection<String>,
+        senderModuleId: String,
+        authorityModuleId: String,
+    ): Boolean {
+        if (senderModuleId != authorityModuleId) return false
+        if (isStaleMembershipAuthoritySnapshot(session, authorityModuleId, rosterEpoch)) return false
+        val channelId = session.channelId ?: return false
+        if (rosterEpoch != session.rosterEpoch) return false
+        val remoteHash = memberHash(channelId, rosterEpoch, memberModuleIds)
+        return remoteHash == memberHashForSession(session)
+    }
+
     fun isEstablishedGroupMember(session: TalkbackSession, moduleId: String): Boolean {
         if (moduleId == session.local.moduleId.value) return false
         if (canonicalMemberModuleIds(session).none { it.value == moduleId }) return false

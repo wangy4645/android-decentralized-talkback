@@ -193,8 +193,16 @@ data class HelloPayload(
             )
         }
         meshTrust?.let { json.put("meshTrust", it.encodeJson()) }
-        senderActiveAdmissionId?.takeIf { it.isNotBlank() }?.let {
-            json.put("senderActiveAdmissionId", it)
+        if (senderActiveAdmissionFieldPresent) {
+            if (!senderActiveAdmissionId.isNullOrBlank()) {
+                json.put("senderActiveAdmissionId", senderActiveAdmissionId)
+            } else {
+                json.put("senderActiveAdmissionId", JSONObject.NULL)
+            }
+        } else {
+            senderActiveAdmissionId?.takeIf { it.isNotBlank() }?.let {
+                json.put("senderActiveAdmissionId", it)
+            }
         }
         return json.toString()
     }

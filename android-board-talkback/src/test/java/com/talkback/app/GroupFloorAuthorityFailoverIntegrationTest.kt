@@ -167,6 +167,65 @@ class GroupFloorAuthorityFailoverIntegrationTest {
         assertTalksAndCaptures(m01, "F14-F07")
     }
 
+    /** R-A field regression: M01 accepts M02 snapshot while roster omits M01, then re-enters via membership_snapshot. */
+    @Test
+    fun t3_fiveNodeFormerAuthorityRestartAfterSurvivorTalk() {
+        val channel = "F14-T3"
+        val members = listOf("M01", "M02", "M03", "M04", "M05")
+        start(members, 50901)
+        val fullPeers = peers
+        call(channel)
+        assertEquals(listOf("M01"), nodes.map { it.runtime.testAuthorityBeliefModuleId(channel) }.distinct())
+
+        leave("M01", channel, evict = false)
+        assertAuthority("M02", channel)
+        val survivors = listOf("M02", "M03", "M04", "M05")
+        val evicted = waitFor(MEMBER_EVICT_WAIT_MS) {
+            maintain(channel)
+            nodes.all { node ->
+                node.runtime.testGroupMemberModuleIds(sid).sorted() == survivors &&
+                    "M01" !in node.runtime.testGroupMemberModuleIds(sid)
+            }
+        }
+        if (!evicted) dumpLogs()
+        assertTrue(
+            "survivors still list M01 members=" +
+                nodes.map { it.moduleId.value to it.runtime.testGroupMemberModuleIds(sid).sorted() },
+            evicted,
+        )
+        nodes.forEach { assertTalksAndCaptures(it, channel) }
+
+        val m01 = newNode(ModuleId("M01"), 50901, fullPeers)
+        nodes.add(0, m01)
+        peers = fullPeers
+        nodes.forEach { it.replaceDiscoveryPeers(fullPeers) }
+        m01.start()
+        m01.runtime.configureChannelMembership(channel, members)
+        nodes.filter { it != m01 }.forEach { it.runtime.configureChannelMembership(channel, members) }
+
+        val m02 = node("M02")
+        val rejoined = waitFor(20_000) {
+            maintain(channel)
+            m01.runtime.testRosterEpoch(sid) == m02.runtime.testRosterEpoch(sid) &&
+                m01.runtime.testGroupMemberModuleIds(sid).sorted() == members &&
+                m02.runtime.testGroupMemberModuleIds(sid).sorted() == members &&
+                admissionActive(m01)
+        }
+        val m01Logs = synchronized(m01.logs) { m01.logs.toList() }
+        val snapshotAccepted = m01Logs.any { it.contains("snapshotApplied") && it.contains("from=M02") }
+        val m02KeepsAuthority = nodes.all { it.runtime.testAuthorityBeliefModuleId(channel) == "M02" }
+        val m01Ptt = runCatching {
+            assertTalksAndCaptures(m01, channel)
+            true
+        }.getOrDefault(false)
+        if (!rejoined || !snapshotAccepted || !m02KeepsAuthority || !m01Ptt) dumpLogs()
+        assertTrue(
+            "T3 rejoin rejoined=$rejoined snapshot=$snapshotAccepted authority=$m02KeepsAuthority ptt=$m01Ptt " +
+                "reject=" + m01Logs.filter { it.contains("snapshotIgnored") }.takeLast(4),
+            rejoined && snapshotAccepted && m02KeepsAuthority && m01Ptt,
+        )
+    }
+
     @Test
     fun f07c_authorityMissingActiveFactRecoversWithoutRegisteringReportedId() {
         f07_formerAuthorityRejoinsAllAgreeOnSuccessorAndSurvivorsTalk()

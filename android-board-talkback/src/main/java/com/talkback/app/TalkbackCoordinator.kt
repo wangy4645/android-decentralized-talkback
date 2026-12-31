@@ -267,6 +267,7 @@ import com.talkback.core.session.GroupAcceptAdmissionResult
 import com.talkback.core.session.GroupFloorAdmissionDiag
 import com.talkback.core.session.GroupAdmissionReadyObservationStore
 import com.talkback.core.session.GroupFloorAdmissionSupport
+import com.talkback.core.session.GroupFloorSuccessorSupport
 import com.talkback.core.session.GroupHelloSenderActiveAdmission
 import com.talkback.core.session.LocalAdmissionInviteDecision
 import com.talkback.core.session.LocalFloorAdmissionState
@@ -11429,6 +11430,7 @@ class TalkbackCoordinator(
             val id = FloorAdmissionId.parse(admissionId) ?: return@runOnCoordinatorSync false
             session.localGroupFloorAdmission.state = LocalFloorAdmissionState.ACCEPT_SENT
             session.localGroupFloorAdmission.admissionId = id
+            broadcastHello()
             true
         }
 
@@ -12505,6 +12507,17 @@ class TalkbackCoordinator(
         maybeNotifyPostTerminalDispatchCapable(payload.moduleId)
     }
 
+    private fun releaseAdmissionReadyEvictionForConfirmedRosterMembers(session: TalkbackSession) {
+        if (session.type != SessionType.GROUP || !session.accepted) return
+        session.groupMembers.forEach { endpoint ->
+            groupAdmissionReadyObservations.releaseRosterEvictionTombstone(
+                session.id,
+                session.groupAdmissionReadyScope,
+                endpoint.moduleId.value,
+            )
+        }
+    }
+
     private fun observeSenderActiveAdmissionFromHello(
         signal: SignalEnvelope,
         payload: HelloPayload,
@@ -12568,6 +12581,24 @@ class TalkbackCoordinator(
                 System.currentTimeMillis(),
                 android.os.SystemClock.elapsedRealtime(),
             )
+        }
+
+    internal fun testResolveFloorAuthoritySuccessor(sessionId: String): String? =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync null
+            resolveFloorAuthoritySuccessor(session)?.value
+        }
+
+    internal fun testLocalIsFloorAuthority(sessionId: String): Boolean =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync false
+            GroupFloorController.isFloorAuthority(session, localModuleId.value)
+        }
+
+    internal fun testReconcileGroupFloorAuthority(sessionId: String, reason: String = "test") =
+        runOnCoordinatorSync {
+            val session = sessions[sessionId] ?: return@runOnCoordinatorSync
+            reconcileGroupFloorAuthority(session, reason)
         }
 
     internal fun testClearAdmissionReadyObservations(sessionId: String) = runOnCoordinator {
@@ -20349,18 +20380,41 @@ class TalkbackCoordinator(
         if (isPeerSignalingReachable(current.value, stateSync.get(current.value))) return
         val successor = resolveFloorAuthoritySuccessor(session) ?: return
         if (successor == current) return
+        if (successor == localModuleId &&
+            !GroupFloorSuccessorSupport.localEstablishedActive(session, localModuleId.value)
+        ) {
+            return
+        }
         handOverFloorAuthority(session, successor, reason)
     }
 
     private fun resolveFloorAuthoritySuccessor(session: TalkbackSession): ModuleId? {
-        val live = session.groupMembers.map { it.moduleId }
-            .filter { it == localModuleId || isPeerSignalingReachable(it.value, stateSync.get(it.value)) }
-            .plus(localModuleId)
-            .toSet()
-        resolveMembershipAuthorityId(session)?.let { ModuleId(it) }
-            ?.takeIf { it in live && it.value !in session.retiredFloorAuthorityModuleIds }
-            ?.let { return it }
-        return resolveBootstrapPrimary(live.filter { it.value !in session.retiredFloorAuthorityModuleIds }.toSet())
+        val reachable =
+            session.groupMembers
+                .map { it.moduleId }
+                .filter { module ->
+                    module == localModuleId ||
+                        isPeerSignalingReachable(module.value, stateSync.get(module.value))
+                }
+                .toSet()
+        val live =
+            if (localModuleId in reachable) {
+                reachable
+            } else {
+                reachable + localModuleId
+            }
+        val nowMs = System.currentTimeMillis()
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        return GroupFloorSuccessorSupport.eligibleSuccessor(
+            session = session,
+            store = groupAdmissionReadyObservations,
+            liveMembers = live,
+            localModuleId = localModuleId,
+            membershipAuthorityId = resolveMembershipAuthorityId(session),
+            electAmong = { candidates -> GroupFloorSuccessorSupport.electAmongEligible(candidates) },
+            nowMs = nowMs,
+            nowElapsedMs = nowElapsed,
+        )
     }
 
     private fun handOverFloorAuthority(
@@ -20887,7 +20941,7 @@ class TalkbackCoordinator(
         fromModuleId: String,
     ): Boolean {
         if (session.type != SessionType.GROUP || !session.accepted) return false
-        if (!payload.rejoin || payload.sdp.isBlank()) return false
+        if (payload.sdp.isBlank()) return false
         if (!isFormerlyAdmittedNotInCanonicalRoster(session, fromModuleId)) return false
         val localMembers = GroupMembershipSupport.canonicalMemberModuleIds(session)
             .map { it.value }
@@ -20895,9 +20949,19 @@ class TalkbackCoordinator(
         val inviteMembers = GroupSessionPayload.parseMembers(payload.members)
             .map { it.moduleId.value }
             .toSet()
-        if (localMembers.size < 2 || inviteMembers.size < 2) return false
-        if (localModuleId.value in inviteMembers) return false
-        if (inviteMembers.none { it !in localMembers }) return false
+        if (localMembers.isEmpty() || inviteMembers.size < 2) return false
+        val missingFromLocal = inviteMembers - localMembers
+        if (missingFromLocal.isEmpty()) return false
+        val missingFromInvite = localMembers - inviteMembers
+        // A lone rejoiner lists the live roster, including local, and adds only itself.
+        // Partition merge either leaves local-only members off the invite, or arrives
+        // after the other side already expanded and still misses at least two remotes.
+        if (localModuleId.value in inviteMembers &&
+            missingFromInvite.isEmpty() &&
+            missingFromLocal.size < 2
+        ) {
+            return false
+        }
         val namedAuthority = payload.floorAuthorityModuleId.takeIf { it.isNotBlank() } ?: fromModuleId
         return namedAuthority == fromModuleId || namedAuthority in inviteMembers
     }
@@ -21791,6 +21855,9 @@ class TalkbackCoordinator(
                         "from=${caller.moduleId.value}" +
                         if (forceAlign) " forceAlign localWas=$localEpochBefore" else ""
                 )
+                if (session.type == SessionType.GROUP) {
+                    releaseAdmissionReadyEvictionForConfirmedRosterMembers(session)
+                }
                 if (session.type == SessionType.CONFERENCE) {
                     syncConferenceUiRosterFromMembership(
                         session,
@@ -21901,6 +21968,17 @@ class TalkbackCoordinator(
                         "localEpoch=${session.rosterEpoch} from=${caller.moduleId.value}" +
                         if (staleRegression) " reason=EPOCH_REGRESSION" else " reason=SAME_EPOCH_DUPLICATE"
                 )
+                if (session.type == SessionType.GROUP &&
+                    GroupMembershipSupport.isSameEpochAuthorityRosterReconfirm(
+                        session,
+                        snapshot.rosterEpoch,
+                        members.map { it.moduleId.value },
+                        caller.moduleId.value,
+                        authorityId,
+                    )
+                ) {
+                    releaseAdmissionReadyEvictionForConfirmedRosterMembers(session)
+                }
                 val factsAuthorityId = admissionFactsSenderAuthorityId(
                     caller.moduleId.value,
                     resolveGroupAdmissionAuthorityId(session),
@@ -22088,12 +22166,12 @@ class TalkbackCoordinator(
         val moduleId = remote.moduleId.value
         val wasFormerlyAdmitted = session.admittedPeerHistory.remove(moduleId) != null
         session.pendingInviteeEndpoints.remove(moduleId)
-        if (session.groupMembers.any { it.moduleId.value == moduleId }) return
-        groupAdmissionReadyObservations.onMemberReturnedToRoster(
+        groupAdmissionReadyObservations.releaseRosterEvictionTombstone(
             session.id,
             session.groupAdmissionReadyScope,
             moduleId,
         )
+        if (session.groupMembers.any { it.moduleId.value == moduleId }) return
         session.groupMembers = session.groupMembers + remote
         GroupMembershipSupport.syncMembershipFromGroupMembers(session)
         bumpRosterEpoch(session, "member_joined")
@@ -23022,8 +23100,12 @@ class TalkbackCoordinator(
                             ?: meshHelloPeerTrustSupplement?.buildLocalHelloDigest(),
                     senderActiveAdmissionId =
                         scopedGroupSession?.let {
-                            GroupHelloSenderActiveAdmission.senderActiveAdmissionIdForSession(it)
+                            GroupHelloSenderActiveAdmission.senderActiveAdmissionWireForSession(it).admissionId
                         },
+                    senderActiveAdmissionFieldPresent =
+                        scopedGroupSession?.let {
+                            GroupHelloSenderActiveAdmission.senderActiveAdmissionWireForSession(it).fieldPresent
+                        } == true,
                 ).encode()
             sendSignal(
                 peer,
@@ -27298,13 +27380,6 @@ class TalkbackCoordinator(
         val incomingAuthority = canonical.floorAuthorityModuleId.takeIf { it.isNotBlank() }?.let { ModuleId(it) }
         if (incomingAuthority != null) {
             adoptFloorAuthorityFromMetadata(session, incomingAuthority, "canonical_metadata")
-            adoptFloorAuthorityFromConfirmedMembership(
-                session,
-                incomingAuthority.value,
-                canonical.rosterEpoch,
-                session.rosterEpoch,
-                "canonical_metadata",
-            )
         }
         canonical.mediaTopology?.let { session.mediaTopology = GroupMediaTopology.fromPayload(it) }
         reconcileGroupFloorAuthority(session, "canonical_metadata")

@@ -298,6 +298,34 @@ class GroupMembershipSupportTest {
     }
 
     @Test
+    fun isSameEpochAuthorityRosterReconfirm_trueAfterDuplicateAuthoritySnapshot() {
+        val s = session("M01", "M02", "M03")
+        val members = s.groupMembers.map { it.moduleId.value }
+        GroupMembershipSupport.applyMembershipSnapshot(s, 1L, 0L, s.groupMembers.toList(), "M01", "M01")
+        assertTrue(
+            GroupMembershipSupport.isSameEpochAuthorityRosterReconfirm(s, 1L, members, "M01", "M01"),
+        )
+    }
+
+    @Test
+    fun isSameEpochAuthorityRosterReconfirm_falseWhenAuthorityWatermarkAhead() {
+        val s = session("M01", "M02", "M03")
+        GroupMembershipSupport.applyMembershipSnapshot(s, 1L, 0L, s.groupMembers.toList(), "M01", "M01")
+        GroupMembershipSupport.applyMembershipSnapshot(
+            s,
+            3L,
+            0L,
+            s.groupMembers.toList(),
+            "M01",
+            "M01",
+        )
+        val members = s.groupMembers.map { it.moduleId.value }
+        assertFalse(
+            GroupMembershipSupport.isSameEpochAuthorityRosterReconfirm(s, 1L, members, "M01", "M01"),
+        )
+    }
+
+    @Test
     fun applyMembershipSnapshot_higherEpochSameMembers_applied() {
         val s = session("M01", "M02", "M03")
         val result = GroupMembershipSupport.applyMembershipSnapshot(
